@@ -1,0 +1,701 @@
+-- Audio Waveform+ 0.2.0 styles | MIT | See AUDIO-WAVEFORM-PLUS.md
+local AWFile = (function()
+-- Read-only Unicode file access. Public Win32 APIs, no subprocess or temporary copy.
+local W={}
+local ok,ffi=pcall(require,'ffi')
+local win
+if ok and ffi.os=='Windows' then
+ local declared=pcall(ffi.cdef,[=[
+  int MultiByteToWideChar(unsigned int, unsigned long, const char*, int, wchar_t*, int);
+  void* CreateFileW(const wchar_t*, unsigned long, unsigned long, void*, unsigned long, unsigned long, void*);
+  int ReadFile(void*, void*, unsigned long, unsigned long*, void*);
+  int SetFilePointerEx(void*, long long, long long*, unsigned long);
+  int CloseHandle(void*);
+  unsigned long GetLastError(void);
+ ]=])
+ if declared then local loaded,lib=pcall(ffi.load,'kernel32');if loaded then win=lib end end
+end
+W.backend=win and 'Win32 Unicode' or 'host io'
+function W.open(path,mode)
+ if not win then return io.open(path,mode) end
+ if type(path)~='string' or path:find('\0',1,true) then return nil,'Invalid file path' end
+ local n=win.MultiByteToWideChar(65001,8,path,#path,nil,0)
+ if n==0 then return nil,'File path is not valid UTF-8' end
+ local wide=ffi.new('wchar_t[?]',n+1)
+ if win.MultiByteToWideChar(65001,8,path,#path,wide,n)~=n then return nil,'Cannot convert Unicode path' end
+ -- GENERIC_READ, share read/write/delete, OPEN_EXISTING, normal attributes.
+ local h=win.CreateFileW(wide,2147483648,7,nil,3,128,nil)
+ if h==ffi.cast('void*',-1) then return nil,'Cannot open audio (Windows error '..tonumber(win.GetLastError())..')' end
+ h=ffi.gc(h,win.CloseHandle)
+ local f={}
+ function f:close()
+  if h then local old=h;h=nil;ffi.gc(old,nil);return win.CloseHandle(old)~=0 end
+  return true
+ end
+ function f:seek(whence,offset)
+  if not h then return nil,'Audio file is closed' end
+  local origin=({set=0,cur=1,['end']=2})[whence or 'cur']
+  if not origin then return nil,'Invalid seek origin' end
+  local result=ffi.new('long long[1]')
+  if win.SetFilePointerEx(h,offset or 0,result,origin)==0 then return nil,'Cannot seek audio' end
+  return tonumber(result[0])
+ end
+ function f:read(count)
+  assert(type(count)=='number' and count>=0 and count==math.floor(count) and count<=67108864,'Audio read exceeds 64 MiB')
+  if not h then return nil,'Audio file is closed' end
+  if count==0 then return '' end
+  local buffer=ffi.new('uint8_t[?]',count)
+  local read=ffi.new('unsigned long[1]')
+  if win.ReadFile(h,buffer,count,read,nil)==0 then return nil,'Cannot read audio' end
+  if read[0]==0 then return nil end
+  return ffi.string(buffer,read[0])
+ end
+ return f
+end
+return W
+
+end)()
+local AW = (function()
+-- Audio Waveform+ DSP core. Original implementation, MIT license.
+local AW = {}
+local pi, sin, cos, sqrt, floor = math.pi, math.sin, math.cos, math.sqrt, math.floor
+function AW.clamp(x,a,b) return math.max(a,math.min(b,x)) end
+local function uint(s,p,n)
+ local v=0; for i=n-1,0,-1 do v=v*256+(s:byte(p+i) or 0) end; return v
+end
+local function ieee(s,p)
+ local u=uint(s,p,4); local sign=u>=2147483648 and -1 or 1
+ local e=floor(u/8388608)%256; local m=u%8388608
+ if e==255 then return 0 end
+ if e==0 then return sign*m*2^-149 end
+ return sign*(1+m/8388608)*2^(e-127)
+end
+function AW.open(path,opener)
+ local f,err=(opener or io.open)(path,'rb'); if not f then return nil,err end
+ local function fail(msg) f:close(); return nil,msg end
+ local head=f:read(12)
+ if not head or #head<12 or head:sub(1,4)~='RIFF' or head:sub(9,12)~='WAVE' then return fail('Expected a little-endian RIFF WAV file') end
+ local size=f:seek('end'); f:seek('set',12)
+ local fmt,data,bytes
+ while f:seek()+8<=size do
+  local h=f:read(8); local n=uint(h,5,4); local pos=f:seek()
+  if pos+n>size then return fail('Truncated WAV chunk') end
+  if h:sub(1,4)=='fmt ' then
+   if n<16 then return fail('Invalid WAV format chunk') end
+   local s=f:read(math.min(n,40))
+   fmt={kind=uint(s,1,2),channels=uint(s,3,2),rate=uint(s,5,4),align=uint(s,13,2),bits=uint(s,15,2)}
+   if fmt.kind==65534 then
+    if #s<40 or uint(s,17,2)<22 then return fail('Invalid extensible WAV') end
+    local guid=s:sub(25,40)
+    if guid:sub(5)~=string.char(0,0,16,0,128,0,0,170,0,56,155,113) then return fail('Unsupported WAV subtype') end
+    fmt.kind=uint(s,25,4)
+    if uint(s,19,2)~=fmt.bits then return fail('Export WAV with equal valid/container bit depth') end
+   end
+  elseif h:sub(1,4)=='data' and not data then data=pos; bytes=n end
+  f:seek('set',pos+n+n%2)
+ end
+ if not fmt or not data then return fail('Missing fmt/data chunk') end
+ if fmt.channels<1 or fmt.channels>32 or fmt.rate<1 then return fail('Invalid WAV channels/sample rate') end
+ if not ((fmt.kind==1 and (fmt.bits==8 or fmt.bits==16 or fmt.bits==24 or fmt.bits==32)) or (fmt.kind==3 and fmt.bits==32)) then return fail('Use PCM 8/16/24/32-bit or float32 WAV') end
+ if fmt.align~=fmt.channels*fmt.bits/8 or bytes%fmt.align~=0 then return fail('Invalid WAV block alignment') end
+ fmt.file=f; fmt.offset=data; fmt.frames=bytes/fmt.align; return fmt
+end
+function AW.samples(w,start,count,channel)
+ local out={}; local first=math.max(0,start); local last=math.min(w.frames,start+count)
+ local raw=''; if last>first then w.file:seek('set',w.offset+first*w.align); raw=w.file:read((last-first)*w.align) or '' end
+ local b=w.bits/8
+ local function sample(p)
+  if w.kind==3 then return ieee(raw,p) end
+  local v=uint(raw,p,b)
+  if b==1 then return (v-128)/128 end
+  local top=2^(w.bits-1); if v>=top then v=v-2^w.bits end; return v/top
+ end
+ for i=0,count-1 do
+  local frame=start+i; local v=0
+  if frame>=first and frame<last then
+   local p=(frame-first)*w.align+1
+   if channel==1 then v=sample(p)
+   elseif channel==2 then v=sample(p+(math.min(2,w.channels)-1)*b)
+   else for c=0,w.channels-1 do v=v+sample(p+c*b)/w.channels end end
+  end
+  out[i+1]=v
+ end
+ return out
+end
+function AW.fft(samples)
+ local n=#samples; assert(n>=4 and math.log(n)/math.log(2)%1<1e-8,'FFT size must be a power of two')
+ local re,im={},{}; local windowSum=0
+ for i=0,n-1 do local w=0.5-0.5*cos(2*pi*i/(n-1)); re[i]=samples[i+1]*w; im[i]=0; windowSum=windowSum+w end
+ local j=0
+ for i=0,n-1 do
+  if i<j then re[i],re[j]=re[j],re[i]; im[i],im[j]=im[j],im[i] end
+  local bit=n/2; while bit>=1 and j>=bit do j=j-bit; bit=bit/2 end; j=j+bit
+ end
+ local len=2
+ while len<=n do
+  for base=0,n-1,len do for k=0,len/2-1 do
+   local angle=-2*pi*k/len; local wr,wi=cos(angle),sin(angle)
+   local a,b=base+k,base+k+len/2; local tr=re[b]*wr-im[b]*wi; local ti=re[b]*wi+im[b]*wr
+   re[b],im[b]=re[a]-tr,im[a]-ti; re[a],im[a]=re[a]+tr,im[a]+ti
+  end end; len=len*2
+ end
+ local mag={}; for k=0,n/2 do mag[k]=sqrt(re[k]^2+im[k]^2)*2/windowSum end
+ -- Explicit endpoints avoid Lua boolean precedence ambiguity.
+ mag[0]=math.abs(re[0])/windowSum; mag[n/2]=math.abs(re[n/2])/windowSum
+ return mag
+end
+function AW.spectrum(w,seconds,o)
+ local n=o.fft; local raw=AW.samples(w,floor(seconds*w.rate)-n+1,n,o.channel)
+ local mag=AW.fft(raw); local result={}; local hi=math.min(o.high,w.rate/2); local lo=math.min(o.low,hi*0.999)
+ for b=1,o.bands do
+  local a,z
+  if o.linear then a=lo+(hi-lo)*(b-1)/o.bands;z=lo+(hi-lo)*b/o.bands
+  else a=lo*(hi/lo)^((b-1)/o.bands);z=lo*(hi/lo)^(b/o.bands) end
+  local k1=math.max(1,math.ceil(a*n/w.rate)); local k2=math.min(n/2,floor(z*n/w.rate))
+  local power=0
+  if k2<k1 then local k=AW.clamp(floor(sqrt(a*z)*n/w.rate+0.5),1,n/2); power=mag[k]^2
+  else for k=k1,k2 do power=power+mag[k]^2 end end
+  -- Hann energy correction: a bin-centered unit sine reads approximately 0 dBFS.
+  result[b]=sqrt(power/1.5)
+ end; return result
+end
+function AW.db(a,gain) return 20*math.log(math.max(1e-12,math.abs(a)))/math.log(10)+(gain or 0) end
+function AW.level(a,o) return AW.clamp((AW.db(a,o.gain)-o.floor)/(o.ceiling-o.floor),0,1) end
+function AW.history(get,frame,fps,o)
+ -- Finite lookback makes seeking, reverse playback and out-of-order rendering deterministic.
+ local look=math.ceil(math.max(o.release,o.hold+o.decay)*fps)
+ local heights,peaks={},{}
+ for age=0,look do
+  local values=get(frame-age)
+  for b=1,o.bands do
+   local v=AW.level(values[b] or 0,o)
+   local body=math.max(0,v-age/math.max(1,o.release*fps))
+   local peak=math.max(0,v-math.max(0,age/fps-o.hold)/math.max(1/fps,o.decay))
+   heights[b]=math.max(heights[b] or 0,body); peaks[b]=math.max(peaks[b] or 0,peak)
+  end
+ end; return heights,peaks
+end
+function AW.color(level,mode,low,mid,high,b,threshold1,threshold2)
+ if mode==2 then local h=((b or 1)-1)*0.61803398875%1; local k=h*6; local x=1-math.abs(k%2-1)
+  local t={{1,x,0},{x,1,0},{0,1,x},{0,x,1},{x,0,1},{1,0,x}}; return t[floor(k)+1]
+ end
+ if mode==1 then if level>=threshold2 then return high elseif level>=threshold1 then return mid else return low end end
+ if mode==3 then return low end
+ local a,z,t=low,mid,level*2; if level>0.5 then a,z,t=mid,high,(level-0.5)*2 end
+ return {a[1]+(z[1]-a[1])*t,a[2]+(z[2]-a[2])*t,a[3]+(z[3]-a[3])*t}
+end
+return AW
+
+end)()
+local AWStyle = (function()
+-- Original geometry implementation. No native shape APIs or third-party source.
+local S={}
+function S.migration(mode,bands)
+ local old=S.resolve({Mode=mode})
+ local values={Family=old.family,DrawStyle=old.draw,Layout=old.radial and 1 or 0,
+  Segmented=old.segmented and 1 or 0,WaveShape=old.wave,WaveDB=old.waveDB and 1 or 0}
+ if old.family==2 then values.WavePoints=bands or 32;values.Playhead=1 end
+ return values
+end
+function S.resolve(v)
+ if (v.Family or 0)>0 then
+  return {family=v.Family,draw=v.DrawStyle or 0,radial=(v.Layout or 0)>0,
+   segmented=(v.Segmented or 0)>0.5,wave=v.WaveShape or 0,waveDB=(v.WaveDB or 0)>0.5}
+ end
+ local mode=math.floor(v.Mode or 0)
+ return {family=(mode==2 or mode==3) and 2 or 1,
+  draw=mode==2 and 1 or 0,radial=mode==4,segmented=mode==0 or mode==4,
+  wave=mode==3 and 1 or 0,waveDB=mode==3}
+end
+function S.wave(samples,count,shape,gain,db,level,sides)
+ local top,bottom={},{}
+ count=math.max(2,math.floor(count));local n=#samples
+ for b=1,count do
+  local first=math.floor((b-1)*n/count)+1
+  local last=math.floor(b*n/count)
+  local value=0
+  if shape==1 or shape==2 then
+   for i=first,last do value=math.max(value,math.abs(samples[i] or 0)) end
+   if shape==2 then value=value^3 end
+  else value=samples[math.min(n,first)] or 0;if shape==3 then value=math.abs(value) end end
+  if db and (shape==1 or shape==2) then value=level(value)
+  else value=math.max(-1,math.min(1,value*gain)) end
+  top[b]=value
+  bottom[b]=(shape==1 or shape==2) and -value or 0
+  if shape==1 or shape==2 then
+   if sides==1 then bottom[b]=0 elseif sides==2 then top[b]=0 end
+  end
+ end
+ return top,bottom
+end
+-- Hold each displayed waveform point, retaining positive and negative excursions.
+-- Finite history keeps reverse playback and arbitrary frame requests deterministic.
+function S.peakHistory(get,frame,fps,hold,decay)
+ local upper,lower={},{}
+ for age=0,math.ceil((hold+decay)*fps) do
+  local top,bottom=get(frame-age)
+  local fall=math.max(0,age/fps-hold)/math.max(1/fps,decay)
+  for b=1,#top do
+   upper[b]=math.max(upper[b] or 0,math.max(top[b],bottom[b])-fall,0)
+   lower[b]=math.min(lower[b] or 0,math.min(top[b],bottom[b])+fall,0)
+  end
+ end
+ return upper,lower
+end
+function S.curve(values,smooth,closed)
+ local n=#values;local out={};if n<2 then return out end
+ local steps=smooth>0 and math.max(1,math.min(8,math.floor(1024/n))) or 1
+ local intervals=closed and n or n-1
+ local function at(i)
+  if closed then return values[(i-1)%n+1] end
+  return values[math.max(1,math.min(n,i))]
+ end
+ for i=1,intervals do
+  local a,b=at(i),at(i+1)
+  for k=0,steps-1 do
+   local t=k/steps;local straight=a+(b-a)*t
+   local m0=(at(i+1)-at(i-1))/2;local m1=(at(i+2)-at(i))/2
+   local cubic=(2*t^3-3*t^2+1)*a+(t^3-2*t^2+t)*m0+(-2*t^3+3*t^2)*b+(t^3-t^2)*m1
+   cubic=math.max(math.min(a,b),math.min(math.max(a,b),cubic))
+   out[#out+1]={(i-1+t)/intervals,straight+(cubic-straight)*smooth}
+  end
+ end
+ out[#out+1]={1,closed and values[1] or values[n]}
+ return out
+end
+function S.render(v,style,top,bottom,peaks,w,h,make,draw,tint)
+ local n=#top;if n<2 then return end
+ local scale=style.family==1 and not style.radial and v.Height or v.Height/2
+ local aspect=w/h;local smooth=math.max(0,math.min(1,v.Smoothing or 0))
+ local function project(u,z)
+  if style.radial then
+   local angle=u*2*math.pi;local r=math.max(0,v.Radius+z*scale)
+   return {v.CenterX+math.cos(angle)*r/aspect,v.BaseY+math.sin(angle)*r}
+  end
+  return {v.CenterX-v.Span/2+u*v.Span,v.BaseY+z*scale}
+ end
+ local function shape(points,closed)
+  local s=make()
+  for i,p in ipairs(points) do local q=project(p[1],p[2]);if i==1 then s:MoveTo(q[1],q[2]) else s:LineTo(q[1],q[2]) end end
+  if closed then s:Close() end
+  return s
+ end
+ local function clip(points,z,above)
+  local out={}
+  for i,p in ipairs(points) do
+   local q=points[i%#points+1]
+   local pin=above and p[2]>=z or not above and p[2]<=z
+   local qin=above and q[2]>=z or not above and q[2]<=z
+   if pin then out[#out+1]=p end
+   if pin~=qin then local t=(z-p[2])/(q[2]-p[2]);out[#out+1]={p[1]+(q[1]-p[1])*t,z} end
+  end
+  return out
+ end
+ local function fill(points,b,alpha)
+  if v.ColorMode==0 or v.ColorMode==1 then
+   local lo,hi=1,-1;for _,p in ipairs(points) do lo=math.min(lo,p[2]);hi=math.max(hi,p[2])end
+   for row=math.max(-32,math.floor(lo*32)),math.min(31,math.ceil(hi*32)-1) do
+    local part=clip(clip(points,row/32,true),(row+1)/32,false)
+    if #part>=3 then draw(shape(part,true),tint(math.abs((row+0.5)/32),b),alpha) end
+   end
+  else
+   local level=0;for _,p in ipairs(points)do level=math.max(level,math.abs(p[2]))end
+   draw(shape(points,true),tint(level,b),alpha)
+  end
+ end
+ local rows=math.max(2,math.floor(v.Rows))
+ -- A needle remains at least one pixel wide instead of disappearing between pixels.
+ local minHalf=style.radial and 0.5/(2*math.pi*math.max(1,h*v.Radius)) or 0.5/(w*v.Span)
+ local half=math.max(minHalf,(1-v.GapX)/(2*n))
+ local function bar(b,lo,hi,alpha)
+  if hi<=lo then return end
+  local u=style.radial and (b-1)/n or (b-0.5)/n
+  fill({{u-half,lo},{u+half,lo},{u+half,hi},{u-half,hi}},b,alpha)
+ end
+ if style.draw==0 then
+  for b=1,n do
+   local lo,hi=math.min(top[b],bottom[b]),math.max(top[b],bottom[b])
+   if style.segmented then
+    for row=1,rows do
+     local a=(row-1)/rows;local z=(row-1+1-v.GapY)/rows
+     if hi>=row/rows then bar(b,a,z,1)
+     elseif style.family==1 and (v.Unlit or 0)>0 then bar(b,a,z,v.Unlit) end
+     if lo<=-row/rows then bar(b,-z,-a,1)
+     elseif style.family==1 and v.Mirror>0 and (v.Unlit or 0)>0 then bar(b,-z,-a,v.Unlit) end
+    end
+   else bar(b,lo,hi,1) end
+  end
+ else
+  local upper=S.curve(top,smooth,style.radial)
+  local lower=S.curve(bottom,smooth,style.radial)
+  if style.draw==1 then
+   for i=2,#upper do
+    local b=math.min(n,math.floor(upper[i-1][1]*n)+1)
+    local level=(math.abs(upper[i-1][2])+math.abs(upper[i][2]))/2
+    if not (style.family==2 and (style.wave==1 or style.wave==2) and v.EnvelopeSides==2) then
+     draw(shape({upper[i-1],upper[i]},false),tint(level,b),1,v.LineWidth/w)
+    end
+    if (style.family==1 and v.Mirror>0) or (style.family==2 and (style.wave==1 or style.wave==2) and v.EnvelopeSides~=1) then
+     draw(shape({lower[i-1],lower[i]},false),tint(level,b),1,v.LineWidth/w)
+    end
+   end
+  else
+   for i=2,#upper do
+    local b=math.min(n,math.floor(upper[i-1][1]*n)+1)
+    fill({upper[i-1],upper[i],lower[i],lower[i-1]},b,1)
+   end
+  end
+ end
+ if v.Peaks>0 then
+  -- Minimum-width needles use a point stroke: Round becomes a true disk.
+  local peakHalf=((v.PeakCap or 0)==0 and v.GapX>=0.99) and 0 or half
+  for b=1,n do
+   local z=style.family==1 and (peaks[b] or 0) or (peaks.upper[b] or 0)
+   local negative=style.family==1 and (v.Mirror>0 and -z or 0) or (peaks.lower[b] or 0)
+   if z>0 or negative<0 then
+    if style.draw==0 and style.segmented then z=math.max(0,math.ceil(z*rows)-1)/rows end
+    local u=style.radial and (b-1)/n or (b-0.5)/n
+    local color=v.PeakOwnColor>0 and {v.PeakR,v.PeakG,v.PeakB} or tint(math.max(z,-negative),b)
+    if z>0 then draw(shape({{u-peakHalf,z},{u+peakHalf,z}},false),color,1,v.LineWidth/w,v.PeakCap) end
+    if negative<0 then
+     if style.draw==0 and style.segmented then negative=-math.max(0,math.ceil(-negative*rows)-1)/rows end
+     draw(shape({{u-peakHalf,negative},{u+peakHalf,negative}},false),color,1,v.LineWidth/w,v.PeakCap)
+    end
+   end
+  end
+ end
+end
+return S
+
+end)()
+-- Standalone Fusion source Fuse. DSP is embedded by build.ps1.
+FuRegisterClass('AudioWaveformPlus', CT_Tool, {
+ REGS_Name='Audio Waveform+', REGS_Category='Fuses\\Audio', REGS_OpIconString='AW+',
+ REGS_OpDescription='Spectrum and waveform with bars, lines and filled curves; linear or radial layout.',
+ REG_NoMotionBlurCtrls=true, REG_TimeVariant=true, REG_Version=5,
+})
+AWControls={}
+local function number(id,label,default,lo,hi,integer)
+ AWControls[id]=self:AddInput(label,id,{LINKID_DataType='Number',INPID_InputControl=(id=='Enabled' or id=='AutoFPS' or id=='Segmented' or id=='WaveDB' or id=='Mirror' or id=='Peaks' or id=='PeakOwnColor') and 'CheckboxControl' or ((id=='FPS' or id=='StartFrame' or id=='Offset' or id=='Reload' or id=='OutputWidth' or id=='OutputHeight') and 'ScrewControl' or 'SliderControl'),INP_Default=default,INP_MinScale=lo,INP_MaxScale=hi,INP_MinAllowed=lo,INP_MaxAllowed=hi,INP_Integer=integer or false,INP_DoNotifyChanged=id=='Enabled'})
+end
+local function combo(id,label,items,default)
+ local a={LINKID_DataType='Number',INPID_InputControl='ComboControl',INP_Default=default or 0,INP_Integer=true,INP_DoNotifyChanged=id=='Source'}
+ for _,s in ipairs(items) do a[#a+1]={CCS_AddString=s} end
+ AWControls[id]=self:AddInput(label,id,a)
+end
+local function color(id,label,rgb,group)
+ for k,component in ipairs({'R','G','B'}) do
+  AWControls[id..component]=self:AddInput(label..' '..component,id..component,{LINKID_DataType='Number',INPID_InputControl='ColorControl',ICS_Name=label,IC_ControlGroup=group,IC_ControlID=k-1,INP_Default=rgb[k]})
+ end
+end
+function Create()
+ local function pref(key,fallback)
+  local ok,value=pcall(function() return self.Comp:GetPrefs(key) end)
+  return ok and type(value)=='number' and value or fallback
+ end
+ local ok,attrs=pcall(function() return self.Comp:GetAttrs() end)
+ local start=ok and attrs.COMPN_RenderStart or 0
+ number('Enabled','Enable visualization',0,0,1,true)
+ -- Resettable migration clock, repaired after activation/file/source changes.
+ -- Old host registration remains cached until Resolve restarts.
+ AWControls.FrameClock=self:AddInput('Frame evaluation','FrameClock',{
+  LINKID_DataType='Number',INP_Default=0,IC_Visible=false,
+ })
+ self:BeginControlNest('Audio source','Audio',true)
+ combo('Source','Source',{'WAV file (real FFT)','External levels / Fairlight Animator','Demo (synthetic, no audio)'})
+ AWControls.File=self:AddInput('WAV file','File',{LINKID_DataType='Text',INPID_InputControl='FileControl',FCS_FilterString='WAV files (*.wav)|*.wav',INPS_DefaultText='',INP_DoNotifyChanged=true})
+ combo('Channel','Channel',{'Mix (phase-sensitive)','Left','Right'})
+ number('FPS','Frame rate',pref('Comp.FrameFormat.Rate',24),1,240)
+ number('AutoFPS','Use composition frame rate',1,0,1,true)
+ number('StartFrame','Audio start frame',start,-1000000,1000000)
+ number('Offset','Audio offset (seconds)',0,-86400,86400)
+ self:EndControlNest()
+ self:AddControlPage('Style')
+ self:BeginControlNest('Appearance','Appearance',true)
+ AWControls.Mode=self:AddInput('Legacy display','Mode',{LINKID_DataType='Number',INP_Default=0,IC_Visible=false})
+ combo('Family','Display',{'Saved appearance (compatibility)','Spectrum','Waveform'})
+ combo('DrawStyle','Draw style',{'Bars / needles','Line','Filled'})
+ combo('Layout','Layout',{'Linear','Radial'})
+ number('Smoothing','Curve smoothing',0,0,1)
+ number('Bands','Spectrum bands',32,2,128,true)
+ number('WavePoints','Waveform detail / points',512,2,1024,true)
+ combo('WaveShape','Waveform shape',{'Normal (signed)','Bold (envelope)','Special (cubic envelope)','Positive (absolute)'})
+ combo('EnvelopeSides','Envelope sides',{'Both sides','Positive / outward only','Negative / inward only'})
+ number('WaveDB','dB scale for envelope',0,0,1,true)
+ number('Segmented','Segmented bars',1,0,1,true)
+ number('Rows','Bar segments',28,2,96,true)
+ number('GapX','Bar gap (high = needles)',0.25,0,0.99)
+ number('GapY','Segment gap',0.23,0,0.9)
+ number('CenterX','Center X',0.5,0,1)
+ number('BaseY','Position Y',0.12,0,1)
+ number('Span','Width',0.88,0.01,1)
+ number('Height','Height',0.72,0.01,1)
+ number('WaveWindow','Waveform time span (seconds)',0.08,0.001,30)
+ number('Playhead','Playhead position in waveform',0.5,0,1)
+ number('LineWidth','Line / peak thickness (pixels)',2,0.5,30)
+ number('Radius','Circle radius',0.18,0,0.5)
+ number('Mirror','Mirror spectrum around baseline',0,0,1,true)
+ number('Opacity','Opacity',1,0,1)
+ self:EndControlNest()
+ self:BeginControlNest('dB and peak hold','Levels',true)
+ number('Gain','Gain (dB)',0,-96,96)
+ number('Floor','Floor (dBFS)',-60,-120,-1)
+ number('Ceiling','Ceiling (dBFS)',0,-60,24)
+ number('Release','Bar fall (sec)',0.12,0,2)
+ number('Peaks','Show peak markers',1,0,1,true)
+ combo('PeakCap','Peak marker line caps',{'Round','Butt (flat)','Square (extended)'})
+ number('Hold','Peak hold (seconds)',0.3,0,3)
+ number('Decay','Peak fall (sec)',0.65,0.01,3)
+ self:EndControlNest()
+ self:AddControlPage('Color')
+ self:BeginControlNest('Colors','Colors',true)
+ combo('ColorMode','Color mode',{'Height gradient','dB zones','Color per band','Solid'})
+ color('Low','Low color',{0.02,0.65,1},10)
+ color('Mid','Middle color',{0.18,0.32,1},11)
+ color('High','High color',{1,0.08,0.6},12)
+ color('Peak','Peak color',{1,0.85,0.12},13)
+ number('Zone1','Middle starts at (dBFS)',-18,-120,24)
+ number('Zone2','High starts at (dBFS)',-6,-120,24)
+ number('PeakOwnColor','Use separate peak color',1,0,1,true)
+ number('Unlit','Unlit segment opacity',0.045,0,1)
+ self:EndControlNest()
+ self:AddControlPage('Advanced')
+ self:BeginControlNest('Spectrum analysis','Analysis',true)
+ combo('FFTSize','FFT size',{'1024 (fast)','2048','4096','8192 (bass detail)'},1)
+ combo('FrequencyScale','Frequency spacing',{'Logarithmic','Linear'})
+ number('LowHz','Low frequency (Hz)',30,1,22000)
+ number('HighHz','High frequency (Hz)',16000,2,96000)
+ number('Reload','Reload audio / cache revision',0,0,1000000,true)
+ self:EndControlNest()
+ self:BeginControlNest('Output','OutputSize',true)
+ -- Canvas dimensions come from the native Background input.
+ self:EndControlNest()
+ self:BeginControlNest('External inputs (linear amplitude, 0..1)','External',false)
+ number('Level','Broadband level (meter / envelope only)',0,0,16)
+ for b=1,32 do number('Band'..b,string.format('Band %02d (real filtered level)',b),0,0,16) end
+ self:EndControlNest()
+ InImage=self:AddInput('Canvas','Input',{LINKID_DataType='Image',LINK_Main=1})
+ Out=self:AddOutput('Output','Output',{LINKID_DataType='Image',LINK_Main=1})
+end
+-- Fuse Input has no SetExpression method. Queue the scripting API on the main
+-- thread, outside render; resetting a node must not permanently remove its clock.
+local function ensureFrameClock()
+ self.Comp:Execute([[
+  for _,tool in pairs(comp:GetToolList(false)) do
+   if tool.ID=='Fuse.AudioWaveformPlus' then
+    local clock=tool.FrameClock
+    if clock and clock:GetExpression()~='time' then clock:SetExpression('time') end
+   end
+  end
+ ]])
+end
+function OnAddToFlow()
+ ensureFrameClock()
+end
+function NotifyChanged(inp,param,time)
+ if not param then return end
+ if (inp==AWControls.Enabled and param.Value>=0.5)
+  or (inp==AWControls.File and tostring(param.Value or '')~='')
+  or inp==AWControls.Source then
+  ensureFrameClock()
+ end
+end
+local waveCache={};local waveCacheKey='';local waveCacheCount=0
+local cache={}; local cacheCount=0; local cacheKey='';local lastError
+local function status(value)
+ pcall(function()self:SetData('AudioWaveformPlus.Status',value)end)
+end
+local function finite(value)
+ value=tonumber(value) or 0
+ return value==value and math.abs(value)~=math.huge and value or 0
+end
+local function historical(input,time)
+ local value=input:GetSource(time)
+ return value and finite(value.Value) or 0
+end
+local function render(req,resources)
+ local v={};for id,c in pairs(AWControls) do
+  local value=c:GetValue(req).Value
+  if id=='File' then v[id]=tostring(value or '')
+  else value=tonumber(value) or 0;if value~=value or math.abs(value)==math.huge then value=0 end;v[id]=value end
+ end
+ v.FPS=AW.clamp(v.FPS,1,240);v.FFTSize=math.floor(AW.clamp(v.FFTSize,0,3))
+ v.Bands=math.floor(AW.clamp(v.Bands,2,128));v.Rows=math.floor(AW.clamp(v.Rows,2,96))
+ v.GapX=AW.clamp(v.GapX,0,0.99);v.GapY=AW.clamp(v.GapY,0,0.9)
+ v.Release=AW.clamp(v.Release,0,2);v.Hold=AW.clamp(v.Hold,0,3);v.Decay=AW.clamp(v.Decay,0.01,3)
+ v.WaveWindow=AW.clamp(v.WaveWindow,0.001,30)
+ v.WavePoints=math.floor(AW.clamp(v.WavePoints,2,1024))
+ v.Smoothing=AW.clamp(v.Smoothing,0,1)
+ v.Playhead=AW.clamp(v.Playhead,0,1)
+ local style=AWStyle.resolve(v)
+ if v.AutoFPS>0.5 then
+  local ok,fps=pcall(function()return self.Comp:GetPrefs('Comp.FrameFormat.Rate')end)
+  if ok and tonumber(fps) and tonumber(fps)>0 then v.FPS=tonumber(fps) end
+ end
+
+ local canvas=InImage:GetValue(req)
+ if not canvas then Out:Set(req,nil);return end
+ if v.Enabled<0.5 or (v.Source==0 and tostring(v.File)=='') then Out:Set(req,canvas);return end
+ local w,h=canvas.Width,canvas.Height
+ if not w or not h or w<1 or h<1 or w*h>8294400 then Out:Set(req,canvas);print('Audio Waveform+: canvas must be at most 3840x2160 pixels');return end
+ -- CopyOf preserves the input DoD. Never write outside its allocated pixels.
+ -- An all-transparent native Background may have an empty DoD.
+ local img=canvas:CopyOf()
+ if not img then error('Image copy was cancelled') end
+ local bounds=img.DataWindow
+ local xMin,yMin,xMax,yMax=0,0,w-1,h-1
+ if bounds then
+  xMin=math.max(0,bounds.left);yMin=math.max(0,bounds.bottom)
+  xMax=math.min(w-1,bounds.right-1);yMax=math.min(h-1,bounds.top-1)
+ end
+ if xMin>xMax or yMin>yMax then error('Canvas has no writable pixels; use a full-frame canvas') end
+ local bands=math.floor(v.Bands); if v.Source==1 then bands=math.min(32,bands) end
+ local o={bands=bands,fft=1024*2^v.FFTSize,channel=v.Channel,low=v.LowHz,high=math.max(v.LowHz+1,v.HighHz),gain=v.Gain,floor=v.Floor,ceiling=math.max(v.Floor+0.01,v.Ceiling),release=v.Release,hold=v.Hold,decay=v.Decay,linear=v.FrequencyScale>0.5}
+ local fps=v.FPS; local frame=math.floor(req.Time); local wav=nil
+ local function time(f) return (f-v.StartFrame)/fps+v.Offset end
+ if v.Source==0 and tostring(v.File)~='' then
+  local err; wav,err=AW.open(self.Comp:MapPath(tostring(v.File)),AWFile and AWFile.open)
+  if not wav then error('Audio Waveform+: '..tostring(err)) end
+  resources.file=wav.file
+ end
+ local key=table.concat({tostring(v.File),v.Reload,o.fft,o.low,o.high,bands,o.channel,v.FrequencyScale,fps,v.StartFrame,v.Offset,wav and wav.frames or 0,wav and wav.rate or 0},'|')
+ if key~=cacheKey then cache={};cacheCount=0;cacheKey=key end
+ local function get(f)
+  if v.Source==0 then
+   if not wav then return {} end
+   if not cache[f] then
+    if cacheCount>=512 then cache={};cacheCount=0 end
+    cache[f]=AW.spectrum(wav,time(f),o);cacheCount=cacheCount+1
+   end;return cache[f]
+  elseif v.Source==2 then
+   local a={};for b=1,bands do a[b]=10^((-42+30*(0.5+0.5*math.sin(f/fps*3+b*0.7))*math.exp(-b/bands*0.8))/20) end;return a
+  else
+   local a={}
+   for b=1,bands do
+    -- GetValue requires a Request. GetSource evaluates a numeric frame.
+    a[b]=historical(AWControls['Band'..b],f)
+   end;return a
+  end
+ end
+ local levels,peaks={},{}
+ local waveTop,waveBottom
+ if style.family==1 then levels,peaks=AW.history(get,frame,fps,o)
+ else
+  local count=v.Family==0 and bands or v.WavePoints
+  local sampleCount=math.max(128,v.WavePoints*2)
+  local playhead=v.Family==0 and 1 or v.Playhead
+  if wav and v.WaveWindow*wav.rate>1048576 then error('Waveform window exceeds 1M samples; shorten time span') end
+  local wk=table.concat({key,v.Source,count,v.WaveWindow,playhead,style.wave,tostring(style.waveDB),v.Gain,v.Floor,v.Ceiling,v.EnvelopeSides},'|')
+  if wk~=waveCacheKey or v.Source==1 then waveCache={};waveCacheCount=0;waveCacheKey=wk end
+  local function getWave(f)
+   if waveCache[f] then return waveCache[f][1],waveCache[f][2] end
+   local samples={}
+   if wav then samples=AW.samples(wav,math.floor((time(f)-v.WaveWindow*playhead)*wav.rate),math.max(2,math.floor(v.WaveWindow*wav.rate)),o.channel)
+   elseif v.Source==2 then for i=1,sampleCount do samples[i]=0.6*math.sin(i*0.17+f*0.12)*math.sin(i/sampleCount*math.pi) end
+   elseif v.Source==1 and (style.wave==1 or style.wave==2) then for i=1,sampleCount do samples[i]=historical(AWControls.Level,f+fps*v.WaveWindow*(i/sampleCount-playhead)) end
+   elseif v.Source==1 then error('Audio Waveform+: signed waveform requires WAV samples; external levels contain no phase') end
+   local t,b=AWStyle.wave(samples,count,style.wave,10^(v.Gain/20),style.waveDB,function(value)return AW.level(value,o)end,v.EnvelopeSides)
+   if waveCacheCount>=256 then waveCache={};waveCacheCount=0 end
+   waveCache[f]={t,b};waveCacheCount=waveCacheCount+1
+   return t,b
+  end
+  waveTop,waveBottom=getWave(frame)
+  for i=1,#waveTop do levels[i]=math.max(math.abs(waveTop[i]),math.abs(waveBottom[i])) end
+  if v.Peaks>0 then
+   local u,l=AWStyle.peakHistory(getWave,frame,fps,v.Hold,v.Decay)
+   peaks={upper=u,lower=l}
+  end
+ end
+ if wav then wav.file:close();resources.file=nil end
+ local low,mid,high,peak={v.LowR,v.LowG,v.LowB},{v.MidR,v.MidG,v.MidB},{v.HighR,v.HighG,v.HighB},{v.PeakR,v.PeakG,v.PeakB}
+ local function tint(t,b)
+  return AW.color(t,v.ColorMode,low,mid,high,b,(v.Zone1-o.floor)/(o.ceiling-o.floor),(v.Zone2-o.floor)/(o.ceiling-o.floor))
+ end
+ -- Geometry stays in Lua. Never send empty paths to ImageChannel/ShapeFill.
+ local function Shape()
+  local sh={paths={}}
+  function sh:AddRectangle(x1,x2,y1,y2)
+   if x2>x1 and y2>y1 then self.paths[#self.paths+1]={{x1,y1},{x2,y1},{x2,y2},{x1,y2}} end
+  end
+  function sh:MoveTo(x,y) self.current={{x,y}};self.paths[#self.paths+1]=self.current end
+  function sh:LineTo(x,y) if self.current then self.current[#self.current+1]={x,y} end end
+  function sh:Close() end
+  return sh
+ end
+ local function draw(shape,c,alpha,outline,cap)
+  local a=AW.clamp(alpha*v.Opacity,0,1)
+  if a==0 or #shape.paths==0 then return end
+  local pixel=Pixel({R=c[1]*a,G=c[2]*a,B=c[3]*a,A=a})
+  local function span(y,x1,x2)
+   y=math.floor(y);if y<yMin or y>yMax then return end
+   local lo=math.max(xMin,math.ceil(x1-0.5));local hi=math.min(xMax,math.ceil(x2-0.5)-1)
+   for x=lo,hi do img:SetPixel(x,y,pixel) end
+  end
+  for _,path in ipairs(shape.paths) do
+   local pts={};local minY,maxY=h,0
+   for i,xy in ipairs(path) do
+    local x,y=xy[1]*w,xy[2]*h
+    if x~=x or y~=y or math.abs(x)>1e8 or math.abs(y)>1e8 then error('Invalid geometry') end
+    pts[i]={x,y};minY=math.min(minY,y);maxY=math.max(maxY,y)
+   end
+   if outline then
+    local radius=AW.clamp(outline*w/2,0.5,15)
+    local extent=cap==2 and radius*math.sqrt(2) or radius
+    for i=2,#pts do
+     local p,q=pts[i-1],pts[i];local dx,dy=q[1]-p[1],q[2]-p[2];local norm=dx*dx+dy*dy
+     local loX=math.max(xMin,math.floor(math.min(p[1],q[1])-extent));local hiX=math.min(xMax,math.ceil(math.max(p[1],q[1])+extent))
+     local loY=math.max(yMin,math.floor(math.min(p[2],q[2])-extent));local hiY=math.min(yMax,math.ceil(math.max(p[2],q[2])+extent))
+     for y=loY,hiY do for x=loX,hiX do
+      local px,py=x+0.5-p[1],y+0.5-p[2]
+      local t=norm>0 and (px*dx+py*dy)/norm or 0
+      local inside
+      if cap==1 or cap==2 then
+       -- Flat caps stop at the endpoint; square caps extend by half the width.
+       local extension=cap==2 and radius/math.sqrt(math.max(norm,1e-20)) or 0
+       inside=norm>0 and t>=-extension and t<=1+extension and (px*dy-py*dx)^2<=radius^2*norm
+       if norm==0 and cap==2 then inside=math.abs(px)<=radius and math.abs(py)<=radius end
+      else
+       t=AW.clamp(t,0,1)
+       inside=(px-t*dx)^2+(py-t*dy)^2<=radius^2
+      end
+      if inside then img:SetPixel(x,y,pixel) end
+     end end
+    end
+   elseif #pts>=3 then
+    for y=math.max(yMin,math.ceil(minY-0.5)),math.min(yMax,math.ceil(maxY-0.5)-1) do
+     local hits={};local scan=y+0.5
+     for i=1,#pts do
+      local p,q=pts[i],pts[i%#pts+1]
+      if (p[2]<=scan and q[2]>scan) or (q[2]<=scan and p[2]>scan) then hits[#hits+1]=p[1]+(scan-p[2])*(q[1]-p[1])/(q[2]-p[2]) end
+     end
+     table.sort(hits);for i=1,#hits-1,2 do span(y,hits[i],hits[i+1]) end
+    end
+   end
+  end
+ end
+ local top,bottom={},{}
+ if style.family==1 then
+  for i,value in ipairs(levels) do top[i]=value;bottom[i]=v.Mirror>0 and -value or 0 end
+ else
+  top,bottom=waveTop,waveBottom
+ end
+ AWStyle.render(v,style,top,bottom,peaks,w,h,Shape,draw,tint)
+ local maxLevel=0;for _,value in ipairs(levels) do maxLevel=math.max(maxLevel,value)end
+ status({state='ready',frame=frame,seconds=time(frame),fps=fps,maximum=maxLevel,
+  sampleRate=wav and wav.rate or 0,source=v.Source,fileBackend=AWFile and AWFile.backend or 'host io'})
+ lastError=nil
+ Out:Set(req,img)
+end
+
+function Process(req)
+ -- pcall handles Lua errors; the renderer avoids the unsafe native shape entry points.
+ local resources={}
+ local ok,err=pcall(render,req,resources)
+ if resources.file then pcall(function()resources.file:close()end) end
+ if not ok then
+  if lastError~=tostring(err) then print('Audio Waveform+: '..tostring(err));lastError=tostring(err) end
+  status({state='error',message=tostring(err)})
+  local ok,input=pcall(function()return InImage:GetValue(req)end)
+  Out:Set(req,ok and input or nil)
+ end
+end
