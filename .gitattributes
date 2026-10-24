@@ -1,0 +1,3 @@
+# Preserve distribution checksums across platforms.
+AudioWaveForm+/* -text
+*.png binary
