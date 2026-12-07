@@ -771,12 +771,861 @@ if FuRegisterClass == nil then
 	return PathStroke
 end
 
+-- BEGIN FUSE UPDATE
+local Update = (function()
+-- Shared update check for the Windows Fusion fuses.
+-- The button calls this. Process never does. No credentials are stored here.
+local M = {}
+
+M.MAX_BYTES = 8388608
+local JSON_NULL = {}
+
+local function utf8char(code)
+	if code < 0 or code > 0x10FFFF then return nil end
+	if code < 0x80 then return string.char(code) end
+	if code < 0x800 then
+		return string.char(0xC0 + math.floor(code / 0x40), 0x80 + code % 0x40)
+	end
+	if code < 0x10000 then
+		return string.char(0xE0 + math.floor(code / 0x1000), 0x80 + math.floor(code / 0x40) % 0x40, 0x80 + code % 0x40)
+	end
+	return nil
+end
+
+local function splitVersion(text)
+	if type(text) ~= "string" or not text:match("^%d+%.%d+%.%d+$") then return nil end
+	local major, minor, patch = text:match("^(%d+)%.(%d+)%.(%d+)$")
+	return { tonumber(major), tonumber(minor), tonumber(patch) }
+end
+
+function M.compareVersions(left, right)
+	local a, b = splitVersion(left), splitVersion(right)
+	if not a or not b then return nil end
+	for i = 1, 3 do
+		if a[i] < b[i] then return -1 end
+		if a[i] > b[i] then return 1 end
+	end
+	return 0
+end
+
+local function jsonValue(text, index)
+	local function skip(at)
+		return text:match("^%s*()", at)
+	end
+	index = skip(index)
+	local char = text:sub(index, index)
+	if char == '"' then
+		local out, i = {}, index + 1
+		while i <= #text do
+			local c = text:sub(i, i)
+			if c == '"' then return table.concat(out), i + 1 end
+			if c == "\\" then
+				local nextChar = text:sub(i + 1, i + 1)
+				local map = { ['"'] = '"', ["\\"] = "\\", ["/"] = "/", b = "\b", f = "\f", n = "\n", r = "\r", t = "\t" }
+				if nextChar == "u" then
+					local hex = text:sub(i + 2, i + 5)
+					if not hex:match("^%x%x%x%x$") then return nil, i end
+					local code = tonumber(hex, 16)
+					if code >= 0xD800 and code <= 0xDFFF then return nil, i end
+					local encoded = utf8char(code)
+					if not encoded then return nil, i end
+					out[#out + 1] = encoded
+					i = i + 6
+				elseif not map[nextChar] then
+					return nil, i
+				else
+					out[#out + 1] = map[nextChar]
+					i = i + 2
+				end
+			else
+				out[#out + 1] = c
+				i = i + 1
+			end
+		end
+		return nil, index
+	end
+	if char == "{" then
+		local object, i = {}, index + 1
+		i = skip(i)
+		if text:sub(i, i) == "}" then return object, i + 1 end
+		while true do
+			local key
+			key, i = jsonValue(text, i)
+			if type(key) ~= "string" then return nil, index end
+			i = skip(i)
+			if text:sub(i, i) ~= ":" then return nil, i end
+			local value
+			value, i = jsonValue(text, i + 1)
+			if value == nil then return nil, index end
+			if value ~= JSON_NULL then object[key] = value end
+			i = skip(i)
+			local mark = text:sub(i, i)
+			if mark == "}" then return object, i + 1 end
+			if mark ~= "," then return nil, i end
+			i = i + 1
+		end
+	end
+	if char == "[" then
+		local list, i = {}, index + 1
+		i = skip(i)
+		if text:sub(i, i) == "]" then return list, i + 1 end
+		while true do
+			local value
+			value, i = jsonValue(text, i)
+			if value == nil then return nil, index end
+			list[#list + 1] = value
+			i = skip(i)
+			local mark = text:sub(i, i)
+			if mark == "]" then return list, i + 1 end
+			if mark ~= "," then return nil, i end
+			i = i + 1
+		end
+	end
+	if text:sub(index, index + 3) == "true" then return true, index + 4 end
+	if text:sub(index, index + 4) == "false" then return false, index + 5 end
+	if text:sub(index, index + 3) == "null" then return JSON_NULL, index + 4 end
+	local number = text:match("^-?%d+%.?%d*", index)
+	if number then
+		local exponent = text:match("^[eE][+%-]?%d+", index + #number)
+		if exponent then number = number .. exponent end
+		local value = tonumber(number)
+		if value == nil then return nil, index end
+		return value, index + #number
+	end
+	return nil, index
+end
+
+function M.decodeJson(text)
+	if type(text) ~= "string" then return nil, "bad-json" end
+	local value, index = jsonValue(text, 1)
+	if type(value) ~= "table" or text:match("%S", index) then return nil, "bad-json" end
+	return value
+end
+
+function M.checkManifest(manifest, spec)
+	if type(manifest) ~= "table" or type(spec) ~= "table" then return "bad-json" end
+	if manifest.schema_version ~= 1 then return "bad-json" end
+	if manifest.product ~= spec.product then return "bad-json" end
+	if manifest.platform ~= "windows" then return "bad-json" end
+	if manifest.channel ~= "stable" then return "disabled" end
+	if manifest.update_enabled ~= true then return "disabled" end
+	if M.compareVersions(manifest.version, manifest.version) ~= 0 then return "bad-version" end
+	local package = manifest.package
+	if type(package) ~= "table" then return "bad-json" end
+	if type(package.url) ~= "string" or type(package.sha256) ~= "string" then return "bad-json" end
+	if #package.sha256 ~= 64 or not package.sha256:match("^%x+$") then
+		return "bad-json"
+	end
+	if type(package.size) ~= "number" or package.size < 1000 or package.size > M.MAX_BYTES or package.size ~= math.floor(package.size) then
+		return "bad-json"
+	end
+	local expectedName = spec.zipPrefix .. manifest.version .. "-Windows.zip"
+	if package.name ~= expectedName then return "bad-url" end
+	local expectedTag = spec.tagPrefix .. manifest.version
+	if manifest.release_tag ~= expectedTag then return "bad-url" end
+	local expectedUrl = "https://github.com/jacoco-c/DaVinci-Resolve/releases/download/" .. expectedTag .. "/" .. expectedName
+	if package.url ~= expectedUrl then return "bad-url" end
+	return nil
+end
+
+function M.decide(localVersion, manifest, spec)
+	if M.compareVersions(localVersion, localVersion) ~= 0 then return nil, "bad-version" end
+	local problem = M.checkManifest(manifest, spec)
+	if problem then return nil, problem end
+	local order = M.compareVersions(localVersion, manifest.version)
+	if order == nil then return nil, "bad-version" end
+	if order >= 0 then return { action = "current" } end
+	return {
+		action = "install",
+		version = manifest.version,
+		url = manifest.package.url,
+		sha256 = manifest.package.sha256:lower(),
+		size = manifest.package.size,
+	}
+end
+
+-- SHA-256 of a binary string. Returns lowercase hex.
+local function rotr(value, count)
+	value = value % 2 ^ 32
+	local wrapped = value % 2 ^ count
+	return math.floor(value / 2 ^ count) + wrapped * 2 ^ (32 - count) % 2 ^ 32
+end
+
+local function add32(a, b)
+	local sum = (a + b) % 2 ^ 32
+	return sum
+end
+
+local function band(a, b)
+	local result, bit = 0, 1
+	for _ = 1, 32 do
+		if a % 2 == 1 and b % 2 == 1 then result = result + bit end
+		a, b = math.floor(a / 2), math.floor(b / 2)
+		bit = bit * 2
+	end
+	return result
+end
+
+local function bit32xor(a, b)
+	local result, bit = 0, 1
+	for _ = 1, 32 do
+		if a % 2 ~= b % 2 then result = result + bit end
+		a, b = math.floor(a / 2), math.floor(b / 2)
+		bit = bit * 2
+	end
+	return result
+end
+
+local function bit32xor3(a, b, c)
+	return bit32xor(bit32xor(a, b), c)
+end
+
+local function bit32not(a)
+	return (2 ^ 32 - 1) - (a % 2 ^ 32)
+end
+
+function M.sha256(data)
+	if type(data) ~= "string" then return nil end
+	local k = {
+		0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+		0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+		0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+		0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+		0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+		0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+		0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+		0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+	}
+	local h = { 0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19 }
+	local bitLength = #data * 8
+	data = data .. "\128" .. string.rep("\0", (55 - #data) % 64) .. string.char(
+		math.floor(bitLength / 2 ^ 56) % 256, math.floor(bitLength / 2 ^ 48) % 256,
+		math.floor(bitLength / 2 ^ 40) % 256, math.floor(bitLength / 2 ^ 32) % 256,
+		math.floor(bitLength / 2 ^ 24) % 256, math.floor(bitLength / 2 ^ 16) % 256,
+		math.floor(bitLength / 2 ^ 8) % 256, bitLength % 256)
+	for block = 1, #data, 64 do
+		local w = {}
+		for i = 0, 15 do
+			local at = block + i * 4
+			w[i] = data:byte(at) * 2 ^ 24 + data:byte(at + 1) * 2 ^ 16 + data:byte(at + 2) * 2 ^ 8 + data:byte(at + 3)
+		end
+		for i = 16, 63 do
+			local s0 = bit32xor3(rotr(w[i - 15], 7), rotr(w[i - 15], 18), math.floor(w[i - 15] / 2 ^ 3))
+			local s1 = bit32xor3(rotr(w[i - 2], 17), rotr(w[i - 2], 19), math.floor(w[i - 2] / 2 ^ 10))
+			w[i] = add32(add32(w[i - 16], s0), add32(w[i - 7], s1))
+		end
+		local a, b, c, d, e, f, g, hh = h[1], h[2], h[3], h[4], h[5], h[6], h[7], h[8]
+		for i = 0, 63 do
+			local s1 = bit32xor3(rotr(e, 6), rotr(e, 11), rotr(e, 25))
+			local ch = bit32xor(band(e, f), band(bit32not(e), g))
+			local temp1 = add32(add32(add32(hh, s1), add32(ch, k[i + 1])), w[i])
+			local s0 = bit32xor3(rotr(a, 2), rotr(a, 13), rotr(a, 22))
+			local maj = bit32xor3(band(a, b), band(a, c), band(b, c))
+			local temp2 = add32(s0, maj)
+			hh, g, f, e, d, c, b, a = g, f, e, add32(d, temp1), c, b, a, add32(temp1, temp2)
+		end
+		h[1], h[2], h[3], h[4] = add32(h[1], a), add32(h[2], b), add32(h[3], c), add32(h[4], d)
+		h[5], h[6], h[7], h[8] = add32(h[5], e), add32(h[6], f), add32(h[7], g), add32(h[8], hh)
+	end
+	local digits = "0123456789abcdef"
+	local hex = {}
+	for i = 1, 8 do
+		local value = h[i] % 2 ^ 32
+		local piece = {}
+		for n = 8, 1, -1 do
+			local digit = value % 16
+			piece[n] = digits:sub(digit + 1, digit + 1)
+			value = math.floor(value / 16)
+		end
+		hex[i] = table.concat(piece)
+	end
+	return table.concat(hex)
+end
+
+local function bitstream(data)
+	local pos, buf, count = 1, 0, 0
+	local function take(width)
+		while count < width do
+			if pos > #data then return nil end
+			buf = buf + data:byte(pos) * 2 ^ count
+			pos = pos + 1
+			count = count + 8
+		end
+		local value = buf % 2 ^ width
+		buf = math.floor(buf / 2 ^ width)
+		count = count - width
+		return value
+	end
+	local function align()
+		buf, count = 0, 0
+	end
+	return take, align
+end
+
+local function huffman(lengths, maxSymbol)
+	local counts, maxLen = {}, 0
+	for symbol = 0, maxSymbol do
+		local length = lengths[symbol] or 0
+		if length > 0 then
+			counts[length] = (counts[length] or 0) + 1
+			if length > maxLen then maxLen = length end
+		end
+	end
+	local nextCode, code = {}, 0
+	for length = 1, maxLen do
+		code = (code + (counts[length - 1] or 0)) * 2
+		nextCode[length] = code
+	end
+	local map = {}
+	for symbol = 0, maxSymbol do
+		local length = lengths[symbol] or 0
+		if length > 0 then
+			map[length] = map[length] or {}
+			map[length][nextCode[length]] = symbol
+			nextCode[length] = nextCode[length] + 1
+		end
+	end
+	return function(take)
+		local code = 0
+		for length = 1, maxLen do
+			local bit = take(1)
+			if bit == nil then return nil end
+			code = code * 2 + bit
+			local symbol = map[length] and map[length][code]
+			if symbol ~= nil then return symbol end
+		end
+		return nil
+	end
+end
+
+local LEN_BASE = { 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258 }
+local LEN_EXTRA = { 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0 }
+local DIST_BASE = { 1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577 }
+local DIST_EXTRA = { 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13 }
+local CODE_ORDER = { 16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15 }
+
+local function fixedTrees()
+	local literal, distance = {}, {}
+	for i = 0, 143 do literal[i] = 8 end
+	for i = 144, 255 do literal[i] = 9 end
+	for i = 256, 279 do literal[i] = 7 end
+	for i = 280, 287 do literal[i] = 8 end
+	for i = 0, 31 do distance[i] = 5 end
+	return huffman(literal, 287), huffman(distance, 31)
+end
+
+local function inflate(data, expected)
+	local take, align = bitstream(data)
+	local bytes, count = {}, 0
+	local function emit(value)
+		count = count + 1
+		if count > M.MAX_BYTES then return false end
+		bytes[count] = string.char(value)
+		return true
+	end
+	local function copy(distance, length)
+		if distance < 1 or distance > count then return false end
+		for _ = 1, length do
+			if not emit(bytes[count - distance + 1]:byte()) then return false end
+		end
+		return true
+	end
+	local function block(literal, distance)
+		while true do
+			local symbol = literal(take)
+			if symbol == nil then return false end
+			if symbol < 256 then
+				if not emit(symbol) then return false end
+			elseif symbol == 256 then
+				return true
+			else
+				local index = symbol - 256
+				local length = LEN_BASE[index]
+				local extra = LEN_EXTRA[index]
+				if not length or not extra then return false end
+				if extra > 0 then
+					local more = take(extra)
+					if more == nil then return false end
+					length = length + more
+				end
+				local distSymbol = distance(take)
+				if distSymbol == nil or distSymbol > 29 then return false end
+				local dist = DIST_BASE[distSymbol + 1]
+				local distExtra = DIST_EXTRA[distSymbol + 1]
+				if distExtra > 0 then
+					local more = take(distExtra)
+					if more == nil then return false end
+					dist = dist + more
+				end
+				if not copy(dist, length) then return false end
+			end
+		end
+	end
+	repeat
+		local final = take(1)
+		local kind = take(2)
+		if final == nil or kind == nil or kind == 3 then return nil, "zip" end
+		if kind == 0 then
+			align()
+			local length, complement = take(16), take(16)
+			if length == nil or complement == nil or (length + complement) % 65536 ~= 65535 then return nil, "zip" end
+			for _ = 1, length do
+				local value = take(8)
+				if value == nil or not emit(value) then return nil, "zip" end
+			end
+		else
+			local literal, distance
+			if kind == 1 then
+				literal, distance = fixedTrees()
+			else
+				local hlit, hdist, hclen = take(5), take(5), take(4)
+				if hlit == nil then return nil, "zip" end
+				hlit, hdist, hclen = hlit + 257, hdist + 1, hclen + 4
+				local codeLengths = {}
+				for i = 1, hclen do
+					local length = take(3)
+					if length == nil then return nil, "zip" end
+					codeLengths[CODE_ORDER[i]] = length
+				end
+				local codeTree = huffman(codeLengths, 18)
+				local lengths, symbol = {}, 0
+				local total = hlit + hdist
+				while symbol < total do
+					local code = codeTree(take)
+					if code == nil then return nil, "zip" end
+					if code < 16 then
+						lengths[symbol] = code
+						symbol = symbol + 1
+					else
+						local repeatLength, extra
+						if code == 16 then
+							repeatLength = lengths[symbol - 1] or 0
+							extra = take(2)
+							if extra == nil then return nil, "zip" end
+							extra = extra + 3
+						elseif code == 17 then
+							repeatLength = 0
+							extra = take(3)
+							if extra == nil then return nil, "zip" end
+							extra = extra + 3
+						else
+							repeatLength = 0
+							extra = take(7)
+							if extra == nil then return nil, "zip" end
+							extra = extra + 11
+						end
+						for _ = 1, extra do
+							lengths[symbol] = repeatLength
+							symbol = symbol + 1
+						end
+					end
+				end
+				local litLengths, distLengths = {}, {}
+				for i = 0, hlit - 1 do litLengths[i] = lengths[i] or 0 end
+				for i = 0, hdist - 1 do distLengths[i] = lengths[hlit + i] or 0 end
+				literal, distance = huffman(litLengths, hlit - 1), huffman(distLengths, hdist - 1)
+			end
+			if not block(literal, distance) then return nil, "zip" end
+		end
+	until final == 1
+	if expected and count ~= expected then return nil, "size" end
+	return table.concat(bytes)
+end
+
+local function u16(data, at)
+	return data:byte(at) + data:byte(at + 1) * 256
+end
+
+local function u32(data, at)
+	return u16(data, at) + u16(data, at + 2) * 65536
+end
+
+function M.fuseFromZip(data, fuseName)
+	if type(data) ~= "string" or type(fuseName) ~= "string" or not fuseName:match("^[%w_]+%.fuse$") then
+		return nil, "zip"
+	end
+	local found, at = nil, 1
+	while at + 30 <= #data do
+		if u32(data, at) ~= 0x04034b50 then break end
+		local flags = u16(data, at + 6)
+		local method = u16(data, at + 8)
+		local compSize = u32(data, at + 18)
+		local rawSize = u32(data, at + 22)
+		local nameLen = u16(data, at + 26)
+		local extraLen = u16(data, at + 28)
+		local nameAt = at + 30
+		local dataAt = nameAt + nameLen + extraLen
+		local encrypted = flags % 2 == 1
+		local described = math.floor(flags / 8) % 2 == 1
+		if encrypted or described or dataAt + compSize - 1 > #data then return nil, "zip" end
+		local name = data:sub(nameAt, nameAt + nameLen - 1)
+		local base = name:match("([^/\\]+)$")
+		if base == fuseName and not name:find("..", 1, true) then
+			if found then return nil, "zip" end
+			local payload = data:sub(dataAt, dataAt + compSize - 1)
+			local plain, problem
+			if method == 0 then
+				plain = payload
+				if #plain ~= rawSize then return nil, "size" end
+			elseif method == 8 then
+				plain, problem = inflate(payload, rawSize)
+				if not plain then return nil, problem or "zip" end
+			else
+				return nil, "zip"
+			end
+			found = plain
+		end
+		at = dataAt + compSize
+	end
+	if not found then return nil, "zip" end
+	return found
+end
+
+function M.allowedUrl(url)
+	if type(url) ~= "string" or #url > 240 or url:find("%s") or url:find("%z") or url:find("@", 1, true) then
+		return false
+	end
+	if url == "https://raw.githubusercontent.com/jacoco-c/DaVinci-Resolve/main/PathStroke/update.json" then return true end
+	if url == "https://raw.githubusercontent.com/jacoco-c/DaVinci-Resolve/main/AudioWaveForm%2B/update.json" then return true end
+	local pathTag, pathFile = url:match("^https://github.com/jacoco%-c/DaVinci%-Resolve/releases/download/pathstroke%-v(%d+%.%d+%.%d+)/PathStroke%-v(%d+%.%d+%.%d+)%-Windows%.zip$")
+	if pathTag and pathTag == pathFile then return true end
+	local waveTag, waveFile = url:match("^https://github.com/jacoco%-c/DaVinci%-Resolve/releases/download/audiowaveformplus%-v(%d+%.%d+%.%d+)/AudioWaveformPlus%-v(%d+%.%d+%.%d+)%-Windows%.zip$")
+	if waveTag and waveTag == waveFile then return true end
+	return false
+end
+
+function M.acceptFuse(bytes, marker)
+	if type(bytes) ~= "string" or type(marker) ~= "string" or marker == "" then return false end
+	if #bytes < 1000 or #bytes > M.MAX_BYTES then return false end
+	if bytes:find("\0", 1, true) then return false end
+	return bytes:find(marker, 1, true) ~= nil
+end
+
+function M.safeInstallPath(root, fuseName)
+	if type(root) ~= "string" or type(fuseName) ~= "string" then return nil end
+	if root:find("%.%.") or root:find("\r", 1, true) or root:find("\n", 1, true) or root:find("\0", 1, true) then
+		return nil
+	end
+	if root:find('"', 1, true) or root:find("'", 1, true) or root:find("|", 1, true) or root:find("%", 1, true) then
+		return nil
+	end
+	if fuseName:find("[\r\n\\/]") or not fuseName:match("^[%w_]+%.fuse$") then return nil end
+	local folder = root:gsub("[\\/]+$", ""):gsub("/", "\\")
+	if not folder:match("^%a:\\") then return nil end
+	if not folder:lower():match("\\blackmagic design\\davinci resolve\\support\\fusion\\fuses$") then return nil end
+	return folder .. "\\" .. fuseName, folder .. "\\" .. fuseName .. ".previous"
+end
+
+return M
+end)()
+local Bridge = (function()
+-- Windows HTTPS download and Fuse-file replace. No shell and no saved credentials.
+local M = {}
+
+local ok, ffi = pcall(require, "ffi")
+local http, kernel
+if ok and ffi.os == "Windows" then
+	pcall(ffi.cdef, [[
+		typedef void* HINTERNET;
+		HINTERNET WinHttpOpen(const wchar_t*, unsigned long, const wchar_t*, const wchar_t*, unsigned long);
+		HINTERNET WinHttpConnect(HINTERNET, const wchar_t*, unsigned short, unsigned long);
+		HINTERNET WinHttpOpenRequest(HINTERNET, const wchar_t*, const wchar_t*, const wchar_t*, const wchar_t*, const wchar_t**, unsigned long);
+		int WinHttpSetOption(HINTERNET, unsigned long, const void*, unsigned long);
+		int WinHttpSendRequest(HINTERNET, const wchar_t*, unsigned long, void*, unsigned long, unsigned long, void*);
+		int WinHttpReceiveResponse(HINTERNET, void*);
+		int WinHttpQueryHeaders(HINTERNET, unsigned long, const wchar_t*, void*, unsigned long*, unsigned long*);
+		int WinHttpQueryDataAvailable(HINTERNET, unsigned long*);
+		int WinHttpReadData(HINTERNET, void*, unsigned long, unsigned long*);
+		int WinHttpCloseHandle(HINTERNET);
+		int MultiByteToWideChar(unsigned int, unsigned long, const char*, int, wchar_t*, int);
+		void* CreateFileW(const wchar_t*, unsigned long, unsigned long, void*, unsigned long, unsigned long, void*);
+		int WriteFile(void*, const void*, unsigned long, unsigned long*, void*);
+		int ReadFile(void*, void*, unsigned long, unsigned long*, void*);
+		int CloseHandle(void*);
+		int DeleteFileW(const wchar_t*);
+		int MoveFileW(const wchar_t*, const wchar_t*);
+		unsigned long GetFileAttributesW(const wchar_t*);
+		unsigned long GetLastError(void);
+	]])
+	local loadedHttp, httpLib = pcall(ffi.load, "winhttp")
+	local loadedKernel, kernelLib = pcall(ffi.load, "kernel32")
+	if loadedHttp then http = httpLib end
+	if loadedKernel then kernel = kernelLib end
+end
+
+local function wide(text)
+	if not kernel or type(text) ~= "string" or text:find("\0", 1, true) then return nil end
+	local count = kernel.MultiByteToWideChar(65001, 0, text, #text, nil, 0)
+	if count == 0 then return nil end
+	local buffer = ffi.new("wchar_t[?]", count + 1)
+	if kernel.MultiByteToWideChar(65001, 0, text, #text, buffer, count) ~= count then return nil end
+	buffer[count] = 0
+	return buffer
+end
+
+local function attributes(path)
+	if not kernel then return nil end
+	local name = wide(path)
+	if not name then return nil end
+	local value = tonumber(kernel.GetFileAttributesW(name))
+	if value == nil or value == 0xFFFFFFFF then return nil end
+	return value
+end
+
+function M.fusesFolder()
+	local root = os.getenv("APPDATA")
+	if type(root) ~= "string" or root == "" or root:find("%.%.") or root:find("\0", 1, true) then return nil end
+	return root .. "\\Blackmagic Design\\DaVinci Resolve\\Support\\Fusion\\Fuses"
+end
+
+function M.folderExists(path)
+	local value = attributes(path)
+	return value ~= nil and math.floor(value / 16) % 2 == 1
+end
+
+function M.exists(path)
+	return attributes(path) ~= nil
+end
+
+local function openFile(path, access, disposition)
+	local name = wide(path)
+	if not name then return nil end
+	local handle = kernel.CreateFileW(name, access, 7, nil, disposition, 128, nil)
+	if handle == nil or handle == ffi.cast("void*", -1) then return nil end
+	return handle
+end
+
+function M.read(path)
+	if not kernel then return nil end
+	local handle = openFile(path, 2147483648, 3)
+	if not handle then return nil end
+	local parts, total = {}, 0
+	local okRead = true
+	while true do
+		local buffer = ffi.new("uint8_t[?]", 65536)
+		local read = ffi.new("unsigned long[1]")
+		if kernel.ReadFile(handle, buffer, 65536, read, nil) == 0 then okRead = false; break end
+		if read[0] == 0 then break end
+		total = total + tonumber(read[0])
+		if total > 8388608 then okRead = false; break end
+		parts[#parts + 1] = ffi.string(buffer, read[0])
+	end
+	kernel.CloseHandle(handle)
+	if not okRead then return nil end
+	return table.concat(parts)
+end
+
+function M.write(path, data)
+	if not kernel or type(data) ~= "string" or #data > 8388608 then return false end
+	local handle = openFile(path, 1073741824, 2)
+	if not handle then return false end
+	local written = ffi.new("unsigned long[1]")
+	local okWrite = kernel.WriteFile(handle, data, #data, written, nil) ~= 0 and tonumber(written[0]) == #data
+	kernel.CloseHandle(handle)
+	return okWrite
+end
+
+function M.remove(path)
+	local name = wide(path)
+	if not name then return false end
+	if kernel.DeleteFileW(name) ~= 0 then return true end
+	return not M.exists(path)
+end
+
+function M.rename(fromPath, toPath)
+	local fromName, toName = wide(fromPath), wide(toPath)
+	if not fromName or not toName then return false end
+	return kernel.MoveFileW(fromName, toName) ~= 0
+end
+
+local function httpsParts(url)
+	if type(url) ~= "string" or #url > 240 or url:find("%s") or url:find("%z") or url:find("@", 1, true) or url:find("\\", 1, true) then
+		return nil
+	end
+	local host, path = url:match("^https://([A-Za-z0-9%-%.]+)(/.*)$")
+	if not host or not path or host:find("%.%.") or path:find("%.%.", 1, true) then return nil end
+	if path:find("[^%w%-%._~%%/]") then return nil end
+	return host, path
+end
+
+function M.get(url, limit, allowed)
+	if not http or not kernel or type(limit) ~= "number" or limit < 1 or limit > 8388608 then return nil, "http" end
+	if type(allowed) ~= "function" or not allowed(url) then return nil, "bad-url" end
+	local host, path = httpsParts(url)
+	if not host then return nil, "bad-url" end
+	local session = http.WinHttpOpen(wide("FusionFuseUpdate"), 4, nil, nil, 0)
+	if not session then session = http.WinHttpOpen(wide("FusionFuseUpdate"), 0, nil, nil, 0) end
+	if not session then return nil, "http" end
+	local connect, request
+	local function cleanup()
+		if request ~= nil then http.WinHttpCloseHandle(request); request = nil end
+		if connect ~= nil then http.WinHttpCloseHandle(connect); connect = nil end
+		if session ~= nil then http.WinHttpCloseHandle(session); session = nil end
+	end
+	local function finish(body, code)
+		cleanup()
+		return body, code
+	end
+	local function setNumber(handle, option, value)
+		local buffer = ffi.new("unsigned long[1]", value)
+		http.WinHttpSetOption(handle, option, buffer, 4)
+	end
+	local hostName, objectName = wide(host), wide(path)
+	if not hostName or not objectName then return finish(nil, "http") end
+	connect = http.WinHttpConnect(session, hostName, 443, 0)
+	if not connect then return finish(nil, "http") end
+	request = http.WinHttpOpenRequest(connect, wide("GET"), objectName, nil, nil, nil, 0x00800000)
+	if not request then return finish(nil, "http") end
+	setNumber(session, 2, 20000)
+	setNumber(session, 3, 20000)
+	setNumber(session, 5, 20000)
+	setNumber(session, 6, 60000)
+	setNumber(request, 88, 1)
+	if http.WinHttpSendRequest(request, nil, 0, nil, 0, 0, nil) == 0 then return finish(nil, "http") end
+	if http.WinHttpReceiveResponse(request, nil) == 0 then return finish(nil, "http") end
+	local status, statusSize = ffi.new("unsigned long[1]"), ffi.new("unsigned long[1]", 4)
+	if http.WinHttpQueryHeaders(request, 19 + 0x20000000, nil, status, statusSize, nil) == 0 or tonumber(status[0]) ~= 200 then
+		return finish(nil, "http")
+	end
+	local length, lengthSize = ffi.new("unsigned long[1]"), ffi.new("unsigned long[1]", 4)
+	if http.WinHttpQueryHeaders(request, 5 + 0x20000000, nil, length, lengthSize, nil) ~= 0 and tonumber(length[0]) > limit then
+		return finish(nil, "size")
+	end
+	local parts, total = {}, 0
+	local available, read = ffi.new("unsigned long[1]"), ffi.new("unsigned long[1]")
+	while true do
+		if http.WinHttpQueryDataAvailable(request, available) == 0 then return finish(nil, "http") end
+		local waiting = tonumber(available[0])
+		if waiting == 0 then break end
+		if total + waiting > limit then return finish(nil, "size") end
+		local buffer = ffi.new("uint8_t[?]", waiting)
+		if http.WinHttpReadData(request, buffer, waiting, read) == 0 then return finish(nil, "http") end
+		local got = tonumber(read[0])
+		if got == 0 then break end
+		total = total + got
+		parts[#parts + 1] = ffi.string(buffer, got)
+	end
+	if total == 0 then return finish(nil, "http") end
+	return finish(table.concat(parts))
+end
+
+return M
+end)()
+local FuseRun = (function()
+-- One button press: read the public update file, download the matching zip,
+-- check it, and replace only the Fuse file. Rendering never calls this.
+local M = {}
+
+local MANIFESTS = {
+	["Path Stroke"] = "https://raw.githubusercontent.com/jacoco-c/DaVinci-Resolve/main/PathStroke/update.json",
+	["Audio Waveform+"] = "https://raw.githubusercontent.com/jacoco-c/DaVinci-Resolve/main/AudioWaveForm%2B/update.json",
+}
+local ZIP_PREFIX = {
+	["Path Stroke"] = "PathStroke-v",
+	["Audio Waveform+"] = "AudioWaveformPlus-v",
+}
+local TAG_PREFIX = {
+	["Path Stroke"] = "pathstroke-v",
+	["Audio Waveform+"] = "audiowaveformplus-v",
+}
+local FUSE_NAME = {
+	["Path Stroke"] = "PathStroke.fuse",
+	["Audio Waveform+"] = "AudioWaveformPlus.fuse",
+}
+
+local function fail(code)
+	return { ok = false, code = code }
+end
+
+local function replaceFile(core, dest, previous, bytes)
+	local staging = dest .. ".new"
+	if not core.write(staging, bytes) then return nil end
+	local function restore(old)
+		if type(old) == "string" then
+			if not (core.rename(previous, dest) and core.read(dest) == old) then
+				core.write(dest, old)
+			end
+		else
+			core.remove(dest)
+		end
+		core.remove(staging)
+	end
+	local old = nil
+	if core.exists(dest) then
+		old = core.read(dest)
+		if type(old) ~= "string" or not core.write(previous, old) then
+			core.remove(staging)
+			return nil
+		end
+		if not core.remove(dest) then
+			if core.write(dest, bytes) and core.read(dest) == bytes then
+				core.remove(staging)
+				return true
+			end
+			core.write(dest, old)
+			core.remove(staging)
+			return nil
+		end
+	end
+	if core.rename(staging, dest) and core.read(dest) == bytes then
+		core.remove(staging)
+		return true
+	end
+	restore(old)
+	return nil
+end
+
+function M.run(core, spec)
+	if type(core) ~= "table" or type(spec) ~= "table" then return fail("bad") end
+	local product = spec.product
+	if MANIFESTS[product] == nil or spec.manifestUrl ~= MANIFESTS[product] then return fail("bad-url") end
+	if spec.version == nil or spec.zipPrefix ~= ZIP_PREFIX[product] or spec.tagPrefix ~= TAG_PREFIX[product] then
+		return fail("bad")
+	end
+	if spec.fuseName ~= FUSE_NAME[product] or type(spec.marker) ~= "string" or spec.marker == "" then
+		return fail("bad")
+	end
+	if type(core.allowedUrl) ~= "function" or not core.allowedUrl(spec.manifestUrl) then return fail("bad-url") end
+	local folder = core.fusesFolder()
+	if type(folder) ~= "string" or not core.folderExists(folder) then return fail("nofolder") end
+	local manifestBody = core.http(spec.manifestUrl, 65536)
+	if type(manifestBody) ~= "string" then return fail("http") end
+	local manifest, jsonError = core.decodeJson(manifestBody)
+	if not manifest then return fail(jsonError or "bad-json") end
+	local decision, problem = core.decide(spec.version, manifest, spec)
+	if not decision then return fail(problem or "bad-json") end
+	if decision.action == "current" then return { ok = true, code = "current" } end
+	if decision.action ~= "install" or not core.allowedUrl(decision.url) then return fail("bad-url") end
+	local zipBody = core.http(decision.url, decision.size)
+	if type(zipBody) ~= "string" then return fail("http") end
+	if #zipBody ~= decision.size then return fail("size") end
+	if core.sha256(zipBody) ~= decision.sha256 then return fail("hash") end
+	local fuseBytes, zipProblem = core.fuseFromZip(zipBody, spec.fuseName)
+	if not fuseBytes then return fail(zipProblem or "zip") end
+	if not core.acceptFuse(fuseBytes, spec.marker) then return fail("marker") end
+	local dest, previous = core.safeInstallPath(folder, spec.fuseName)
+	if not dest or not previous then return fail("nofolder") end
+	if not replaceFile(core, dest, previous, fuseBytes) then return fail("busy") end
+	return { ok = true, code = "installed", version = decision.version }
+end
+
+return M
+end)()
+-- END FUSE UPDATE
+
 local TEXT = {
 	en = {
 		node = "Path Stroke", category = "Fuses\\Path",
 		description = "Tapered stroke along a path. Fusion fills the outline.",
 		path = "Path", polyline = "Polyline", range = "Range",
 		apply = "Apply", applyHint = "Connect a path, then press Apply.",
+		update = "Update", updateHint = "Checks for a newer version, then downloads and installs it.",
+		updateChecking = "Checking for updates...",
+		updateCurrent = "This is the latest version.",
+		updateInstalled = "The new version is installed. Quit Resolve and open it again.",
+		updateFailed = "The update stopped. The current fuse was left as it is.",
+		updateOffline = "The update could not be downloaded. The current fuse was left as it is.",
+		updateFolder = "PathStroke.fuse is not in the standard Fuses folder, so it was not replaced.",
 		position = "Position", length = "Length", taperIn = "Taper In", taperOut = "Taper Out",
 		startWidth = "Start Width %", endWidth = "End Width %", thin = "Thin", thick = "Thick", thickness = "Thickness %", middle = "Middle Width %", middleAt = "Middle Position",
 		point1Width = "Point 1 Width %", point1At = "Point 1 Position",
@@ -793,6 +1642,13 @@ local TEXT = {
 		description = "太さの変わる線。輪郭だけ計算し、塗りは Fusion に任せる。",
 		path = "パス", polyline = "ポリライン", range = "範囲",
 		apply = "反映", applyHint = "パスをつないでから、反映を押す。",
+		update = "更新", updateHint = "新しい版を確認し、ダウンロードしてインストールします。",
+		updateChecking = "更新を確認しています...",
+		updateCurrent = "いまの版が最新です。",
+		updateInstalled = "新しい版を入れました。Resolve を終了して、もう一度開いてください。",
+		updateFailed = "更新を完了できませんでした。いまの Fuse はそのままです。",
+		updateOffline = "更新を取得できませんでした。いまの Fuse はそのままです。",
+		updateFolder = "標準の Fuses フォルダに PathStroke.fuse がないため、置き換えていません。",
 		position = "位置", length = "長さ", taperIn = "入り", taperOut = "抜き",
 		startWidth = "始点の太さ％", endWidth = "終点の太さ％", thin = "細い", thick = "太い", thickness = "太さ％", middle = "真ん中の太さ％", middleAt = "真ん中の位置",
 		point1Width = "ポイント1の太さ％", point1At = "ポイント1の位置",
@@ -809,6 +1665,13 @@ local TEXT = {
 		description = "沿路径改变粗细。只计算轮廓，由 Fusion 填充。",
 		path = "路径", polyline = "折线", range = "范围",
 		apply = "应用", applyHint = "先连接路径，再按应用。",
+		update = "更新", updateHint = "检查新版本，然后下载并安装。",
+		updateChecking = "正在检查更新...",
+		updateCurrent = "当前已是最新版本。",
+		updateInstalled = "已安装新版本。请退出 Resolve 后重新打开。",
+		updateFailed = "更新没有完成。当前 Fuse 保持不变。",
+		updateOffline = "无法下载更新。当前 Fuse 保持不变。",
+		updateFolder = "标准 Fuses 文件夹里没有 PathStroke.fuse，因此没有替换。",
 		position = "位置", length = "长度", taperIn = "入", taperOut = "出",
 		startWidth = "起点粗细％", endWidth = "终点粗细％", thin = "细", thick = "粗", thickness = "粗细％", middle = "中段粗细％", middleAt = "中段位置",
 		point1Width = "点1粗细％", point1At = "点1位置",
@@ -825,6 +1688,13 @@ local TEXT = {
 		description = "Trazo de grosor variable. Fusion rellena el contorno.",
 		path = "Trazado", polyline = "Polilínea", range = "Rango",
 		apply = "Aplicar", applyHint = "Conecta el trazado y pulsa Aplicar.",
+		update = "Actualizar", updateHint = "Busca una versión nueva, la descarga e instala.",
+		updateChecking = "Buscando actualizaciones...",
+		updateCurrent = "Esta es la versión más reciente.",
+		updateInstalled = "La versión nueva está instalada. Cierra Resolve y ábrelo de nuevo.",
+		updateFailed = "La actualización no terminó. El Fuse actual no cambió.",
+		updateOffline = "No se pudo descargar la actualización. El Fuse actual no cambió.",
+		updateFolder = "PathStroke.fuse no está en la carpeta Fuses estándar, así que no se reemplazó.",
 		position = "Posición", length = "Longitud", taperIn = "Entrada", taperOut = "Salida",
 		startWidth = "Grosor inicial %", endWidth = "Grosor final %", thin = "Fino", thick = "Grueso", thickness = "Grosor %", middle = "Grosor central %", middleAt = "Posición central",
 		point1Width = "Grosor punto 1 %", point1At = "Posición punto 1",
@@ -841,6 +1711,13 @@ local TEXT = {
 		description = "Traço de espessura variável. O Fusion preenche o contorno.",
 		path = "Traçado", polyline = "Polilinha", range = "Intervalo",
 		apply = "Aplicar", applyHint = "Ligue o traçado e prima Aplicar.",
+		update = "Atualizar", updateHint = "Procura uma versão nova, transfere e instala.",
+		updateChecking = "A procurar atualizações...",
+		updateCurrent = "Esta é a versão mais recente.",
+		updateInstalled = "A versão nova foi instalada. Feche o Resolve e abra-o outra vez.",
+		updateFailed = "A atualização não terminou. O Fuse atual ficou como estava.",
+		updateOffline = "Não foi possível transferir a atualização. O Fuse atual ficou como estava.",
+		updateFolder = "PathStroke.fuse não está na pasta Fuses padrão, por isso não foi substituído.",
 		position = "Posição", length = "Comprimento", taperIn = "Entrada", taperOut = "Saída",
 		startWidth = "Espessura inicial %", endWidth = "Espessura final %", thin = "Fino", thick = "Grosso", thickness = "Espessura %", middle = "Espessura do meio %", middleAt = "Posição do meio",
 		point1Width = "Espessura ponto 1 %", point1At = "Posição ponto 1",
@@ -857,6 +1734,13 @@ local TEXT = {
 		description = "Trait d'épaisseur variable. Fusion remplit le contour.",
 		path = "Tracé", polyline = "Polyligne", range = "Plage",
 		apply = "Appliquer", applyHint = "Reliez le tracé, puis cliquez sur Appliquer.",
+		update = "Mettre à jour", updateHint = "Vérifie, télécharge et installe la version plus récente.",
+		updateChecking = "Recherche d'une mise à jour...",
+		updateCurrent = "Cette version est la plus récente.",
+		updateInstalled = "La nouvelle version est installée. Quittez Resolve, puis rouvrez-le.",
+		updateFailed = "La mise à jour s'est arrêtée. Le Fuse actuel est inchangé.",
+		updateOffline = "Le téléchargement a échoué. Le Fuse actuel est inchangé.",
+		updateFolder = "PathStroke.fuse n'est pas dans le dossier Fuses standard, donc il n'a pas été remplacé.",
 		position = "Position", length = "Longueur", taperIn = "Entrée", taperOut = "Sortie",
 		startWidth = "Épaisseur début %", endWidth = "Épaisseur fin %", thin = "Mince", thick = "Épais", thickness = "Épaisseur %", middle = "Épaisseur du milieu %", middleAt = "Position du milieu",
 		point1Width = "Épaisseur point 1 %", point1At = "Position point 1",
@@ -873,6 +1757,13 @@ local TEXT = {
 		description = "Линия переменной толщины. Fusion заливает контур.",
 		path = "Контур", polyline = "Полилиния", range = "Диапазон",
 		apply = "Применить", applyHint = "Подключите контур и нажмите «Применить».",
+		update = "Обновить", updateHint = "Проверяет новую версию, скачивает и устанавливает её.",
+		updateChecking = "Проверка обновления...",
+		updateCurrent = "Установлена последняя версия.",
+		updateInstalled = "Новая версия установлена. Закройте Resolve и откройте снова.",
+		updateFailed = "Обновление не завершилось. Текущий Fuse не изменён.",
+		updateOffline = "Не удалось скачать обновление. Текущий Fuse не изменён.",
+		updateFolder = "PathStroke.fuse нет в стандартной папке Fuses, поэтому файл не заменён.",
 		position = "Позиция", length = "Длина", taperIn = "Вход", taperOut = "Выход",
 		startWidth = "Толщина начала %", endWidth = "Толщина конца %", thin = "Тонкий", thick = "Толстый", thickness = "Толщина %", middle = "Толщина середины %", middleAt = "Позиция середины",
 		point1Width = "Толщина точки 1 %", point1At = "Позиция точки 1",
@@ -889,6 +1780,13 @@ local TEXT = {
 		description = "เส้นที่ความหนาเปลี่ยน Fusion เป็นคนเติมด้านใน",
 		path = "เส้นทาง", polyline = "โพลีไลน์", range = "ช่วง",
 		apply = "ใช้เส้น", applyHint = "ต่อเส้นทาง แล้วกดใช้เส้น",
+		update = "อัปเดต", updateHint = "ตรวจหาเวอร์ชันใหม่ แล้วดาวน์โหลดและติดตั้ง",
+		updateChecking = "กำลังตรวจอัปเดต...",
+		updateCurrent = "ใช้รุ่นล่าสุดอยู่แล้ว",
+		updateInstalled = "ติดตั้งรุ่นใหม่แล้ว ปิด Resolve แล้วเปิดใหม่",
+		updateFailed = "อัปเดตไม่เสร็จ ไฟล์เดิมยังอยู่เหมือนเดิม",
+		updateOffline = "ดาวน์โหลดไม่สำเร็จ ไฟล์เดิมยังอยู่เหมือนเดิม",
+		updateFolder = "ไม่พบ PathStroke.fuse ในโฟลเดอร์ Fuses มาตรฐาน จึงไม่ได้แทนที่",
 		position = "ตำแหน่ง", length = "ความยาว", taperIn = "เข้า", taperOut = "ออก",
 		startWidth = "ความหนาต้น %", endWidth = "ความหนาท้าย %", thin = "เรียว", thick = "หนา", thickness = "ความหนา %", middle = "ความหนากลาง %", middleAt = "ตำแหน่งกลาง",
 		point1Width = "ความหนาจุด 1 %", point1At = "ตำแหน่งจุด 1",
@@ -905,6 +1803,13 @@ local TEXT = {
 		description = "Nét đổi độ dày. Fusion tô phần trong của đường viền.",
 		path = "Đường", polyline = "Đa tuyến", range = "Phạm vi",
 		apply = "Áp dụng", applyHint = "Nối đường, rồi bấm Áp dụng.",
+		update = "Cập nhật", updateHint = "Kiểm tra bản mới, rồi tải về và cài.",
+		updateChecking = "Đang kiểm tra bản cập nhật...",
+		updateCurrent = "Đây là bản mới nhất.",
+		updateInstalled = "Đã cài bản mới. Hãy thoát Resolve rồi mở lại.",
+		updateFailed = "Chưa cập nhật xong. Fuse hiện tại được giữ nguyên.",
+		updateOffline = "Không tải được bản cập nhật. Fuse hiện tại được giữ nguyên.",
+		updateFolder = "Không thấy PathStroke.fuse trong thư mục Fuses chuẩn, nên chưa thay.",
 		position = "Vị trí", length = "Độ dài", taperIn = "Vào", taperOut = "Ra",
 		startWidth = "Độ dày đầu %", endWidth = "Độ dày cuối %", thin = "Mỏng", thick = "Dày", thickness = "Độ dày %", middle = "Độ dày giữa %", middleAt = "Vị trí giữa",
 		point1Width = "Độ dày điểm 1 %", point1At = "Vị trí điểm 1",
@@ -921,6 +1826,13 @@ local TEXT = {
 		description = "굵기가 바뀌는 선. 윤곽만 계산하고 채우기는 Fusion이 한다.",
 		path = "패스", polyline = "폴리라인", range = "범위",
 		apply = "적용", applyHint = "패스를 연결한 뒤 적용을 누르세요.",
+		update = "업데이트", updateHint = "새 버전을 확인하고 받아서 설치합니다.",
+		updateChecking = "업데이트를 확인하는 중...",
+		updateCurrent = "지금 버전이 최신입니다.",
+		updateInstalled = "새 버전을 넣었습니다. Resolve를 종료한 뒤 다시 여세요.",
+		updateFailed = "업데이트를 끝내지 못했습니다. 현재 Fuse는 그대로입니다.",
+		updateOffline = "업데이트를 받지 못했습니다. 현재 Fuse는 그대로입니다.",
+		updateFolder = "표준 Fuses 폴더에 PathStroke.fuse가 없어 바꾸지 않았습니다.",
 		position = "위치", length = "길이", taperIn = "인", taperOut = "아웃",
 		startWidth = "시작 두께 %", endWidth = "끝 두께 %", thin = "가늘게", thick = "굵게", thickness = "두께 %", middle = "가운데 두께 %", middleAt = "가운데 위치",
 		point1Width = "포인트 1 두께 %", point1At = "포인트 1 위치",
@@ -991,7 +1903,7 @@ FuRegisterClass("PathStroke", CT_Tool, {
 	REG_NoMotionBlurCtrls = true,
 	REG_TimeVariant = true,
 	REG_Fuse_NoReload = true,
-	REG_Version = 5,
+	REG_Version = 6,
 })
 
 local function slider(name, id, default, lo, hi, hardLo, hardHi)
@@ -1203,6 +2115,20 @@ function Create()
 			INPS_ExecuteOnChange = APPLY_BUTTON,
 		})
 	end)
+	InUpdateStatus = self:AddInput(T.updateHint, "UpdateStatus", {
+		LINKID_DataType = "Text",
+		INPID_InputControl = "LabelControl",
+		INP_External = false,
+		INP_Passive = true,
+	})
+	InUpdate = self:AddInput(T.update, "Update", {
+		LINKID_DataType = "Number",
+		INPID_InputControl = "ButtonControl",
+		INP_External = false,
+		INP_Integer = true,
+		INP_DoNotifyChanged = true,
+		ICD_Width = 1.0,
+	})
 	InPoly = self:AddInput(T.polyline, "Polyline", {
 		LINKID_DataType = "Polyline",
 		INP_Required = false,
@@ -1399,8 +2325,77 @@ function OnAddToFlow()
 	queueMirror(false)
 end
 
+local updateBusy = false
+
+local function updateText(code)
+	if code == "current" then return T.updateCurrent end
+	if code == "installed" then return T.updateInstalled end
+	if code == "http" then return T.updateOffline end
+	if code == "nofolder" then return T.updateFolder end
+	return T.updateFailed
+end
+
+local function setUpdateStatus(text)
+	pcall(function() InUpdateStatus:SetAttrs({ LINKS_Name = text }) end)
+	pcall(function() self:SetData("PathStroke.UpdateStatus", text) end)
+end
+
+local function updateCore()
+	return {
+		allowedUrl = Update.allowedUrl,
+		decodeJson = Update.decodeJson,
+		decide = Update.decide,
+		sha256 = Update.sha256,
+		fuseFromZip = Update.fuseFromZip,
+		acceptFuse = Update.acceptFuse,
+		safeInstallPath = Update.safeInstallPath,
+		MAX_BYTES = Update.MAX_BYTES,
+		fusesFolder = Bridge.fusesFolder,
+		folderExists = Bridge.folderExists,
+		exists = Bridge.exists,
+		read = Bridge.read,
+		write = Bridge.write,
+		remove = Bridge.remove,
+		rename = Bridge.rename,
+		http = function(url, limit)
+			return Bridge.get(url, limit, Update.allowedUrl)
+		end,
+	}
+end
+
+local function runFuseUpdate()
+	setUpdateStatus(T.updateChecking)
+	local okRun, result = pcall(function()
+		return FuseRun.run(updateCore(), {
+			product = "Path Stroke",
+			version = "1.1.2",
+			manifestUrl = "https://raw.githubusercontent.com/jacoco-c/DaVinci-Resolve/main/PathStroke/update.json",
+			zipPrefix = "PathStroke-v",
+			tagPrefix = "pathstroke-v",
+			fuseName = "PathStroke.fuse",
+			marker = 'FuRegisterClass("PathStroke"',
+		})
+	end)
+	if not okRun or type(result) ~= "table" then
+		setUpdateStatus(T.updateFailed)
+		return
+	end
+	setUpdateStatus(updateText(result.code))
+end
+
 function NotifyChanged(inp, param, time)
 	local id = inputIdentity(inp)
+	if id == "Update" then
+		if updateBusy then return end
+		local value = 0
+		pcall(function() value = param.Value end)
+		if type(value) ~= "number" or value < 0.5 then return end
+		updateBusy = true
+		pcall(function() self:SetInput("Update", 0) end)
+		pcall(runFuseUpdate)
+		updateBusy = false
+		return
+	end
 	if id == "PointCount" then
 		revealWidthControls()
 		return

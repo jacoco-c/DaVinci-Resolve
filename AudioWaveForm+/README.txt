@@ -1,4 +1,4 @@
-# Audio Waveform+ 0.2.0 — Windows
+# Audio Waveform+ 0.2.1 — Windows
 
 WAV音声から、音に合わせて動くスペクトラムや波形を作るFusion用Fuseです。
 バー・線・塗りつぶし、直線・円形を組み合わせられます。
@@ -49,9 +49,15 @@ Fusion画面のスクリーンショットではありません。
 
 ## 更新・取り外し
 
-更新はResolveを終了して同名Fuseを置き換え、再起動します。
-取り外す場合はResolveを終了し、コピーしたAudioWaveformPlus.fuseを取り除きます。
-そのFuseを使う既存コンポジションでは、再インストールするまでノードを利用できなくなります。
+ノードの Update を押すと、公開されている最新版を確認します。新しい版があれば、ダウンロードして AudioWaveformPlus.fuse の置き換えまで行います。
+置き換えたあとも、開いている Resolve には、終了してもう一度開くまで反映されません。
+0.2.0 にはこのボタンがありません。その版から移る最初の一度は、下のインストール手順でファイルをコピーします。
+取得先は GitHub の公開リリースです。GitHub にログインしていなくても取得できます。
+
+https://github.com/jacoco-c/DaVinci-Resolve/releases
+
+取り外す場合は Resolve を終了し、コピーした AudioWaveformPlus.fuse を取り除きます。
+その Fuse を使う既存コンポジションでは、再インストールするまでノードを利用できなくなります。
 
 ## 同梱物
 

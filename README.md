@@ -1,7 +1,9 @@
 # DaVinci Resolve tools
 
-DaVinci Resolve / Fusion向けツールをまとめるリポジトリです。
-現在は非公開で準備中です。
+DaVinci Resolve / Fusion向けツールの公開リポジトリです。
+
+配布物は、各リリースに添付した Windows ZIP です。GitHub が自動で作る Source code ZIP は使いません。
+GitHub にログインしていなくても、公開中の ZIP を取得できます。
 
 ## Audio Waveform+
 
@@ -12,8 +14,9 @@ DaVinci Resolve / Fusion向けツールをまとめるリポジトリです。
 - [ライセンス（MIT）](AudioWaveForm%2B/LICENSE)
 - [更新情報](AudioWaveForm%2B/update.json)
 
-配布ZIPはReleasesの下書きへ添付しています。GitHubの自動生成Source code ZIPではなく、
-AudioWaveformPlus-v0.2.0-Windows.zipを配布物として使います。
+現行の配布物は AudioWaveformPlus-v0.2.1-Windows.zip です。
+ノードの Update が、この更新情報を見て新しい版をダウンロードし、Fuse ファイルを置き換えます。
+置き換えたあとは Resolve を終了して、もう一度開いてください。
 
 ## Path Stroke
 
@@ -24,15 +27,16 @@ AudioWaveformPlus-v0.2.0-Windows.zipを配布物として使います。
 - [ライセンス（MIT）](PathStroke/LICENSE)
 - [更新情報](PathStroke/update.json)
 
-配布物は PathStroke-v1.1.1-Windows.zip です。Source code ZIPは使いません。
+現行の配布物は PathStroke-v1.1.2-Windows.zip です。
+ノードの「更新」が、この更新情報を見て新しい版をダウンロードし、Fuse ファイルを置き換えます。
+置き換えたあとは Resolve を終了して、もう一度開いてください。
 
-## 更新機能の準備状況
+## 更新のしかた
 
-各製品の update.json は将来の更新チェック用の情報です。現在は update_enabled=false / channel=draft です。
-どちらの Fuse にも、更新チェックとインストールボタンはまだ実装していません。
-非公開リポジトリや下書きの配布物は、認証なしには取得できません。
-利用者へGitHubトークンを配布したり、Fuseへ認証情報を埋め込んだりしない方針です。
-公開範囲の変更・リリース公開は、所有者の指示を受けてから行います。
+update.json は channel=stable、update_enabled=true です。
+Fuse は HTTPS でこのファイルと、そこに書かれた公式 ZIP だけを取得します。SHA-256 が一致したときだけ、Fuses フォルダの本体ファイルを置き換えます。
+認証情報は Fuse にも配布物にも入れていません。
+描画の途中では通信しません。ボタンを押したときだけ取得します。
 
-今後ほかのツールを追加しても混同しないよう、リリースタグは製品名を含めます。
-Audio Waveform+の例: audiowaveformplus-v0.2.0。Path Strokeの例: pathstroke-v1.1.1。
+リリースタグは製品名を含めます。
+Audio Waveform+ の現行タグは audiowaveformplus-v0.2.1、Path Stroke の現行タグは pathstroke-v1.1.2 です。
