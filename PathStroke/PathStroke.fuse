@@ -1,0 +1,1720 @@
+-- マスクのパスに沿った線。輪郭の点だけ計算し、中の塗りは Fusion の ShapeFill に渡す。
+-- 太さは始点、途中の点0〜3個、終点。100% がパスの線と同じ。0% で消え、200% で2倍。
+-- 選んでいない途中の点は太さに使わない。点が重なっている間は、番号の大きい点の太さになる。
+-- 入りと抜きは最初の区間と最後の区間だけを短くする。0 のときは、点と点の間を線全体で滑らかにつなぐ。
+
+local PathStroke = {}
+
+local function clamp(value, low, high)
+	if value < low then return low end
+	if value > high then return high end
+	return value
+end
+
+local function smooth(t)
+	t = clamp(t, 0, 1)
+	return t * t * (3 - 2 * t)
+end
+
+function PathStroke.normalizeKnots(raw)
+	local nearStart, nearEnd, middle = {}, {}, {}
+	for index, knot in ipairs(raw or {}) do
+		if type(knot) == "table" then
+			local at = tonumber(knot.at or knot[1]) or 0
+			local width = tonumber(knot.w or knot[2]) or 1
+			if at < 0 then at = 0 end
+			if at > 1 then at = 1 end
+			if width < 0 then width = 0 end
+			local item = { at = at, w = width, i = index }
+			if at <= 1e-3 then
+				nearStart[#nearStart + 1] = item
+			elseif at >= 1 - 1e-3 then
+				nearEnd[#nearEnd + 1] = item
+			else
+				middle[#middle + 1] = item
+			end
+		end
+	end
+	local startWidth = 1
+	if #nearStart > 0 then
+		local best = nearStart[1]
+		for i = 2, #nearStart do
+			if nearStart[i].i < best.i then best = nearStart[i] end
+		end
+		startWidth = best.w
+	end
+	local endWidth = 1
+	if #nearEnd > 0 then
+		local best = nearEnd[1]
+		for i = 2, #nearEnd do
+			if nearEnd[i].i > best.i then best = nearEnd[i] end
+		end
+		endWidth = best.w
+	end
+	table.sort(middle, function(a, b)
+		if a.at < b.at - 1e-12 then return true end
+		if b.at < a.at - 1e-12 then return false end
+		return a.i < b.i
+	end)
+	local collapsed = {}
+	for _, knot in ipairs(middle) do
+		local prev = collapsed[#collapsed]
+		if prev and (knot.at - prev.at) <= 1e-4 then
+			if knot.i >= prev.i then
+				prev.at = knot.at
+				prev.w = knot.w
+				prev.i = knot.i
+			end
+		else
+			collapsed[#collapsed + 1] = { at = knot.at, w = knot.w, i = knot.i }
+		end
+	end
+	local knots = { { at = 0, w = startWidth } }
+	for _, knot in ipairs(collapsed) do
+		knots[#knots + 1] = { at = knot.at, w = knot.w }
+	end
+	knots[#knots + 1] = { at = 1, w = endWidth }
+	return knots
+end
+
+local function envelopeAt(along, winLen, fadeInPx, fadeOutPx, knots)
+	if along < -1e-4 or along > winLen + 1e-4 then return 0 end
+	local count = #knots
+	if count == 0 then return 1 end
+	if winLen <= 1e-6 then
+		if count >= 3 then return knots[2].w end
+		return knots[1].w or 1
+	end
+	local t = along / winLen
+	if t < 0 then t = 0 end
+	if t > 1 then t = 1 end
+	if count < 3 then
+		local startWidth = knots[1].w
+		local endWidth = knots[count].w
+		return startWidth + (endWidth - startWidth) * smooth(t)
+	end
+	local first = knots[2]
+	local last = knots[count - 1]
+	local fadeIn = (fadeInPx or 0) / winLen
+	local fadeOut = (fadeOutPx or 0) / winLen
+	if fadeIn < 0 then fadeIn = 0 end
+	if fadeOut < 0 then fadeOut = 0 end
+	local leftEnd = first.at
+	if fadeIn > 1e-4 and fadeIn < first.at - 1e-4 then leftEnd = fadeIn end
+	local rightStart = last.at
+	if fadeOut > 1e-4 and (1 - fadeOut) > last.at + 1e-4 then rightStart = 1 - fadeOut end
+	if leftEnd > rightStart then
+		local meet = (leftEnd + rightStart) * 0.5
+		leftEnd, rightStart = meet, meet
+	end
+	local startWidth = knots[1].w
+	local endWidth = knots[count].w
+	if t <= leftEnd then
+		if leftEnd <= 1e-6 then return first.w end
+		return startWidth + (first.w - startWidth) * smooth(t / leftEnd)
+	end
+	if t >= rightStart then
+		local span = 1 - rightStart
+		if span <= 1e-6 then return endWidth end
+		return last.w + (endWidth - last.w) * smooth((t - rightStart) / span)
+	end
+	if t < first.at then return first.w end
+	if t > last.at then return last.w end
+	for i = 2, count - 2 do
+		local a = knots[i]
+		local b = knots[i + 1]
+		if t <= b.at then
+			local span = b.at - a.at
+			if span <= 1e-6 then return b.w end
+			return a.w + (b.w - a.w) * smooth((t - a.at) / span)
+		end
+	end
+	return last.w
+end
+
+function PathStroke.envelope(along, winLen, fadeInPx, fadeOutPx, startW, midW, endW, midAt)
+	if type(startW) == "table" then
+		return envelopeAt(along, winLen, fadeInPx, fadeOutPx, PathStroke.normalizeKnots(startW))
+	end
+	if along < -1e-4 or along > winLen + 1e-4 then return 0 end
+	if winLen <= 1e-6 then return midW or 1 end
+	local t = along / winLen
+	if t < 0 then t = 0 end
+	if t > 1 then t = 1 end
+	if type(startW) ~= "number" then startW = 1 end
+	if type(midW) ~= "number" then midW = 1 end
+	if type(endW) ~= "number" then endW = 1 end
+	if startW < 0 then startW = 0 end
+	if midW < 0 then midW = 0 end
+	if endW < 0 then endW = 0 end
+	midAt = clamp(type(midAt) == "number" and midAt or 0.5, 0, 1)
+	local fadeIn = (fadeInPx or 0) / winLen
+	local fadeOut = (fadeOutPx or 0) / winLen
+	if fadeIn < 0 then fadeIn = 0 end
+	if fadeOut < 0 then fadeOut = 0 end
+	local leftEnd = midAt
+	if fadeIn > 1e-4 and fadeIn < midAt - 1e-4 then leftEnd = fadeIn end
+	local rightStart = midAt
+	if fadeOut > 1e-4 and (1 - fadeOut) > midAt + 1e-4 then rightStart = 1 - fadeOut end
+	if leftEnd > rightStart then
+		local meet = (leftEnd + rightStart) * 0.5
+		leftEnd, rightStart = meet, meet
+	end
+	if t <= leftEnd then
+		if leftEnd <= 1e-6 then return midW end
+		return startW + (midW - startW) * smooth(t / leftEnd)
+	end
+	if t >= rightStart then
+		local span = 1 - rightStart
+		if span <= 1e-6 then return endW end
+		return midW + (endW - midW) * smooth((t - rightStart) / span)
+	end
+	return midW
+end
+
+function PathStroke.intervals(total, position, length, closed)
+	if total <= 1e-6 or length <= 0 then return {} end
+	local span = math.min(length, 1)
+	if not closed then
+		local s = math.max(0, position)
+		local e = math.min(1, position + span)
+		if e <= s + 1e-8 then return {} end
+		local sp, ep = s * total, e * total
+		return { { s = sp, e = ep, offset0 = 0, winLen = ep - sp } }
+	end
+	if span >= 0.999999 then
+		return { { s = 0, e = total, offset0 = 0, winLen = total } }
+	end
+	local start = position % 1
+	if start < 0 then start = start + 1 end
+	local finish = start + span
+	if finish <= 1 then
+		local sp, ep = start * total, finish * total
+		return { { s = sp, e = ep, offset0 = 0, winLen = ep - sp } }
+	end
+	local sp = start * total
+	local ep = (finish - 1) * total
+	local winLen = (total - sp) + ep
+	return {
+		{ s = sp, e = total, offset0 = 0, winLen = winLen },
+		{ s = 0, e = ep, offset0 = total - sp, winLen = winLen },
+	}
+end
+
+local function widthMul(value)
+	if type(value) ~= "number" then return 1 end
+	if value < 0 then return 0 end
+	if value > 8 then return 8 end
+	return value
+end
+
+function PathStroke.profile(opts, total)
+	local fadeIn = math.max(0, opts.fadeIn or 0)
+	local fadeOut = math.max(0, opts.fadeOut or 0)
+	local radius = math.max(0, opts.lineWidth or 15) * 0.5
+	local raw
+	if type(opts.knots) == "table" then
+		raw = {}
+		for i, knot in ipairs(opts.knots) do
+			local at = knot.at
+			if at == nil then at = knot[1] end
+			local width = knot.w
+			if width == nil then width = knot[2] end
+			raw[i] = { at = at, w = widthMul(width) }
+		end
+	else
+		raw = {
+			{ at = 0, w = widthMul(opts.startW) },
+			{ at = clamp(tonumber(opts.midAt) or 0.5, 0, 1), w = widthMul(opts.midW) },
+			{ at = 1, w = widthMul(opts.endW) },
+		}
+	end
+	return fadeIn * total, fadeOut * total, PathStroke.normalizeKnots(raw), radius
+end
+
+function PathStroke.pointLayout(startPct, midPct, endPct, midAt)
+	startPct = tonumber(startPct) or 100
+	midPct = tonumber(midPct) or 100
+	endPct = tonumber(endPct) or 100
+	midAt = clamp(tonumber(midAt) or 0.5, 0, 1)
+	local flat = math.abs(startPct - midPct) < 0.05 and math.abs(midPct - endPct) < 0.05
+	if flat then
+		return {
+			{ at = 0.25, w = midPct },
+			{ at = 0.5, w = midPct },
+			{ at = 0.75, w = midPct },
+		}
+	end
+	return {
+		{ at = midAt, w = midPct },
+		{ at = midAt, w = midPct },
+		{ at = midAt, w = midPct },
+	}
+end
+
+function PathStroke.choosePointCount(startPct, endPct, points)
+	local raw = { { at = 0, w = (tonumber(startPct) or 100) * 0.01 } }
+	for _, point in ipairs(points or {}) do
+		raw[#raw + 1] = { at = point.at, w = (tonumber(point.w) or 100) * 0.01 }
+	end
+	raw[#raw + 1] = { at = 1, w = (tonumber(endPct) or 100) * 0.01 }
+	local knots = PathStroke.normalizeKnots(raw)
+	local width = knots[1].w
+	local flat = true
+	for i = 2, #knots do
+		if math.abs(knots[i].w - width) >= 0.0005 then
+			flat = false
+			break
+		end
+	end
+	if flat then return 0 end
+	local count = #knots - 2
+	if count < 0 then count = 0 end
+	if count > 3 then count = 3 end
+	return count
+end
+
+local function addSample(samples, x, y)
+	local n = #samples
+	if n > 0 then
+		local prev = samples[n]
+		local dx, dy = x - prev.x, y - prev.y
+		if dx * dx + dy * dy < 1e-8 then return end
+	end
+	if n >= 8000 then return end
+	samples[n + 1] = { x = x, y = y }
+end
+
+local function flatten(points, closed)
+	local samples = {}
+	local function segment(a, b)
+		local straight = math.abs(a.rx or 0) < 1e-6 and math.abs(a.ry or 0) < 1e-6
+			and math.abs(b.lx or 0) < 1e-6 and math.abs(b.ly or 0) < 1e-6
+		if straight then
+			addSample(samples, a.x, a.y)
+			addSample(samples, b.x, b.y)
+			return
+		end
+		local c1x, c1y = a.x + a.rx, a.y + a.ry
+		local c2x, c2y = b.x + b.lx, b.y + b.ly
+		local est = math.sqrt((c1x - a.x) ^ 2 + (c1y - a.y) ^ 2)
+			+ math.sqrt((c2x - c1x) ^ 2 + (c2y - c1y) ^ 2)
+			+ math.sqrt((b.x - c2x) ^ 2 + (b.y - c2y) ^ 2)
+		local steps = math.floor(est / 1.25 + 0.5)
+		if steps < 1 then steps = 1 end
+		if steps > 80 then steps = 80 end
+		for i = 0, steps do
+			local t = i / steps
+			local u = 1 - t
+			local uu, tt = u * u, t * t
+			addSample(samples,
+				uu * u * a.x + 3 * uu * t * c1x + 3 * u * tt * c2x + tt * t * b.x,
+				uu * u * a.y + 3 * uu * t * c1y + 3 * u * tt * c2y + tt * t * b.y)
+		end
+	end
+	for i = 1, #points - 1 do
+		segment(points[i], points[i + 1])
+	end
+	if closed and #points >= 2 then
+		segment(points[#points], points[1])
+	end
+	if #samples < 2 then return samples, 0 end
+	local total = 0
+	samples[1].d = 0
+	for i = 2, #samples do
+		local dx = samples[i].x - samples[i - 1].x
+		local dy = samples[i].y - samples[i - 1].y
+		total = total + math.sqrt(dx * dx + dy * dy)
+		samples[i].d = total
+	end
+	return samples, total
+end
+
+function PathStroke.toPixels(points, frameW, frameH, centerX, centerY, size, angleDeg)
+	local ang = math.rad(angleDeg or 0)
+	local ca, sa = math.cos(ang), math.sin(ang)
+	local function vec(dx, dy)
+		local x = (dx or 0) * size * frameW
+		local y = (dy or 0) * size * frameH
+		return x * ca - y * sa, x * sa + y * ca
+	end
+	local out = {}
+	for i, pt in ipairs(points) do
+		local x, y = vec(pt.x, pt.y)
+		local lx, ly = vec(pt.lx, pt.ly)
+		local rx, ry = vec(pt.rx, pt.ry)
+		out[i] = {
+			x = centerX * frameW + x,
+			y = centerY * frameH + y,
+			lx = lx, ly = ly, rx = rx, ry = ry,
+		}
+	end
+	return out
+end
+
+local function pointOn(samples, total, dist, closed)
+	if closed then
+		dist = dist % total
+		if dist < 0 then dist = dist + total end
+	else
+		if dist <= 0 then return samples[1].x, samples[1].y end
+		if dist >= total then return samples[#samples].x, samples[#samples].y end
+	end
+	for i = 2, #samples do
+		local b = samples[i]
+		if b.d >= dist - 1e-8 then
+			local a = samples[i - 1]
+			local span = b.d - a.d
+			local t = span > 1e-8 and (dist - a.d) / span or 0
+			if t < 0 then t = 0 end
+			if t > 1 then t = 1 end
+			return a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t
+		end
+	end
+	return samples[#samples].x, samples[#samples].y
+end
+
+local function direction(samples, total, d0, d1, closed)
+	local x0, y0 = pointOn(samples, total, d0, closed)
+	local x1, y1 = pointOn(samples, total, d1, closed)
+	local dx, dy = x1 - x0, y1 - y0
+	local len = math.sqrt(dx * dx + dy * dy)
+	if len < 1e-8 then return nil end
+	return dx / len, dy / len
+end
+
+local function push(list, x, y)
+	local n = #list
+	if n > 0 then
+		local prev = list[n]
+		local dx, dy = x - prev.x, y - prev.y
+		if dx * dx + dy * dy < 0.04 then return end
+	end
+	list[n + 1] = { x = x, y = y }
+end
+
+local function addArc(list, cx, cy, radius, a0, a1)
+	if radius < 0.2 then
+		push(list, cx, cy)
+		return
+	end
+	local sweep = a1 - a0
+	local steps = math.floor(math.abs(sweep) / (math.pi / 10) + 0.5)
+	if steps < 3 then steps = 3 end
+	if steps > 24 then steps = 24 end
+	for i = 1, steps do
+		local a = a0 + sweep * (i / steps)
+		push(list, cx + math.cos(a) * radius, cy + math.sin(a) * radius)
+	end
+end
+
+function PathStroke.outline(opts)
+	opts = opts or {}
+	local frameW = math.max(1, math.floor(opts.width or 1920))
+	local frameH = math.max(1, math.floor(opts.height or 1080))
+	local pixelPoints = opts.pixelPoints
+	if not pixelPoints then
+		pixelPoints = PathStroke.toPixels(
+			opts.points or {}, frameW, frameH,
+			opts.centerX or 0.5, opts.centerY or 0.5,
+			opts.size or 1, opts.angle or 0)
+	end
+	local samples, total = flatten(pixelPoints, opts.closed == true)
+	local result = { loops = {}, left = {}, right = {}, length = total, vertices = 0 }
+	if (opts.lineWidth or 15) <= 0 or #samples < 2 or total <= 1e-6 then return result end
+	local fadeInPx, fadeOutPx, knots, radius = PathStroke.profile(opts, total)
+	if radius < 0.05 then return result end
+	local ivs = PathStroke.intervals(total, opts.position or 0, opts.length or 1, opts.closed == true)
+	if #ivs == 0 then return result end
+	local flatStart = opts.flatStart
+	local flatEnd = opts.flatEnd
+	if flatStart == nil then flatStart = opts.flat == true end
+	if flatEnd == nil then flatEnd = opts.flat == true end
+	local fullClosed = opts.closed == true and (opts.length or 1) >= 0.999999
+
+	local function radiusAt(along, winLen)
+		return radius * PathStroke.envelope(along, winLen, fadeInPx, fadeOutPx, knots)
+	end
+
+	local function frameAt(dist, along, winLen, wrap)
+		local eps = 0.75
+		local t0x, t0y = direction(samples, total, dist - eps, dist, wrap)
+		local t1x, t1y = direction(samples, total, dist, dist + eps, wrap)
+		if not t0x then t0x, t0y = t1x, t1y end
+		if not t1x then t1x, t1y = t0x, t0y end
+		if not t0x then t0x, t0y, t1x, t1y = 1, 0, 1, 0 end
+		local n0x, n0y = -t0y, t0x
+		local n1x, n1y = -t1y, t1x
+		local bx, by = n0x + n1x, n0y + n1y
+		local bl = math.sqrt(bx * bx + by * by)
+		local scale = 1
+		if bl < 1e-4 then
+			bx, by = n1x, n1y
+		else
+			bx, by = bx / bl, by / bl
+			local dot = n1x * bx + n1y * by
+			if dot < 0.3 then dot = 0.3 end
+			if dot > 1 then dot = 1 end
+			scale = 1 / dot
+		end
+		local x, y = pointOn(samples, total, dist, wrap)
+		local raw = radiusAt(along, winLen)
+		local reach = raw * scale
+		local align = t0x * t1x + t0y * t1y
+		if align > 1 then align = 1 end
+		if align < -1 then align = -1 end
+		local turn = math.atan2(t0x * t1y - t0y * t1x, align)
+		local tanHalf = math.tan(math.abs(turn) * 0.5)
+		if tanHalf < 0 then tanHalf = 0 end
+		if tanHalf > 4 then tanHalf = 4 end
+		local limit = 0
+		if math.abs(turn) > 0.15 and raw > 0.05 then limit = raw * tanHalf end
+		return {
+			x = x, y = y, dist = dist, limit = limit,
+			nx = bx, ny = by, r = reach,
+		}
+	end
+
+	local function cornerMarks()
+		local marks = {}
+		local function seg(i0, i1)
+			local dx = samples[i1].x - samples[i0].x
+			local dy = samples[i1].y - samples[i0].y
+			local len = math.sqrt(dx * dx + dy * dy)
+			if len < 1e-6 then return nil end
+			return dx / len, dy / len
+		end
+		local last = #samples
+		for i = 2, last - 1 do
+			local ax, ay = seg(i - 1, i)
+			local bx, by = seg(i, i + 1)
+			if ax and bx and ax * bx + ay * by < 0.98 then
+				marks[#marks + 1] = samples[i].d
+			end
+		end
+		if opts.closed == true and last >= 3 then
+			local ax, ay = seg(last - 1, last)
+			local bx, by = seg(1, 2)
+			if ax and bx and ax * bx + ay * by < 0.98 then
+				marks[#marks + 1] = 0
+			end
+		end
+		return marks
+	end
+	local marks = cornerMarks()
+
+	local function trimRows(rows, wrap)
+		local function hidden(row, index)
+			if not wrap and (index == 1 or index == #rows) then return false end
+			if row.limit > 0.5 then return false end
+			for _, corner in ipairs(rows) do
+				if corner.limit > 0.5 then
+					local gap = math.abs(row.dist - corner.dist)
+					if wrap and total > 0 and gap > total * 0.5 then gap = total - gap end
+					if gap <= corner.limit and gap > 1e-3 then return true end
+				end
+			end
+			return false
+		end
+		local kept = {}
+		for index, row in ipairs(rows) do
+			if not hidden(row, index) then kept[#kept + 1] = row end
+		end
+		return kept
+	end
+
+	local function stations(dist0, dist1, winLen, offset0, wrap)
+		local span = dist1 - dist0
+		local count = math.floor(span / 4 + 0.5)
+		if count < 1 then count = 1 end
+		if count > 1500 then count = 1500 end
+		local dists = {}
+		local function consider(dist)
+			if dist < dist0 - 1e-4 or dist > dist1 + 1e-4 then return end
+			dists[#dists + 1] = dist
+		end
+		for i = 0, count do consider(dist0 + span * (i / count)) end
+		for _, mark in ipairs(marks) do consider(mark) end
+		table.sort(dists)
+		local rows, prev = {}, -1e9
+		for _, dist in ipairs(dists) do
+			if dist - prev > 0.05 then
+				local along = (dist - dist0) + offset0
+				rows[#rows + 1] = frameAt(dist, along, winLen, wrap)
+				prev = dist
+			end
+		end
+		return trimRows(rows, wrap)
+	end
+
+	local function sidePoints(rows, sign)
+		local out = {}
+		for _, row in ipairs(rows) do
+			push(out, row.x + sign * row.nx * row.r, row.y + sign * row.ny * row.r)
+		end
+		return out
+	end
+
+	local function ribbon(rows, capStart, capEnd)
+		local left = sidePoints(rows, 1)
+		local right = sidePoints(rows, -1)
+		local loop = {}
+		for i = 1, #left do push(loop, left[i].x, left[i].y) end
+		local last = rows[#rows]
+		if capEnd and last.r >= 0.2 then
+			local aL = math.atan2(last.ny, last.nx)
+			addArc(loop, last.x, last.y, last.r, aL, aL - math.pi)
+		end
+		for i = #right, 1, -1 do push(loop, right[i].x, right[i].y) end
+		local first = rows[1]
+		if capStart and first.r >= 0.2 then
+			local aL = math.atan2(first.ny, first.nx)
+			addArc(loop, first.x, first.y, first.r, aL - math.pi, aL - 2 * math.pi)
+		end
+		return left, right, loop
+	end
+
+	if fullClosed then
+		local rows = stations(0, total, total, 0, true)
+		if #rows > 1 then table.remove(rows) end
+		local left = sidePoints(rows, 1)
+		local right = sidePoints(rows, -1)
+		if #left >= 3 then result.loops[#result.loops + 1] = left end
+		if #right >= 3 then
+			local hole = {}
+			for i = #right, 1, -1 do push(hole, right[i].x, right[i].y) end
+			result.loops[#result.loops + 1] = hole
+		end
+		result.left, result.right = left, right
+	else
+		for index, iv in ipairs(ivs) do
+			local rows = stations(iv.s, iv.e, iv.winLen, iv.offset0, false)
+			local capStart = (not flatStart) and index == 1
+			local capEnd = (not flatEnd) and index == #ivs
+			local left, right, loop = ribbon(rows, capStart, capEnd)
+			if index == 1 then
+				result.left, result.right = left, right
+			end
+			if #loop >= 3 then result.loops[#result.loops + 1] = loop end
+		end
+	end
+	local count = 0
+	for _, loop in ipairs(result.loops) do count = count + #loop end
+	result.vertices = count
+	return result
+end
+
+local function component(point, names, index, fallback)
+	if point == nil then return fallback end
+	local ok, got = pcall(function()
+		for _, name in ipairs(names) do
+			local value = point[name]
+			if type(value) == "number" then return value end
+			if type(value) == "table" or type(value) == "userdata" or type(value) == "cdata" then
+				local inner = value.Value
+				if type(inner) == "number" then return inner end
+			end
+		end
+		local indexed = point[index]
+		if type(indexed) == "number" then return indexed end
+		return nil
+	end)
+	if ok and type(got) == "number" then return got end
+	return fallback
+end
+
+local function isCoordinate(point)
+	local kind = type(point)
+	if kind ~= "table" and kind ~= "userdata" and kind ~= "cdata" then return false end
+	return component(point, { "X", "x" }, 1, nil) ~= nil and component(point, { "Y", "y" }, 2, nil) ~= nil
+end
+
+local function pointFrom(point)
+	if not isCoordinate(point) then return nil end
+	local linear = false
+	pcall(function()
+		if point.Linear == true or point.linear == true then linear = true end
+	end)
+	local function handle(names, index)
+		if linear then return 0 end
+		return component(point, names, index, 0)
+	end
+	return {
+		x = component(point, { "X", "x" }, 1, 0),
+		y = component(point, { "Y", "y" }, 2, 0),
+		lx = handle({ "LX", "lx" }, 3),
+		ly = handle({ "LY", "ly" }, 4),
+		rx = handle({ "RX", "rx" }, 5),
+		ry = handle({ "RY", "ry" }, 6),
+	}
+end
+
+local function listFrom(container)
+	if type(container) ~= "table" and type(container) ~= "userdata" then return nil, false end
+	local closed = false
+	local okClosed, flag = pcall(function() return container.Closed or container.closed end)
+	if okClosed and flag == true then closed = true end
+	local keys, seen = {}, {}
+	local function consider(key, point)
+		if type(key) ~= "number" or seen[key] or pointFrom(point) == nil then return end
+		seen[key] = true
+		keys[#keys + 1] = key
+	end
+	pcall(function()
+		for key, point in pairs(container) do consider(key, point) end
+	end)
+	if #keys < 2 then
+		for key = 1, 512 do
+			local ok, point = pcall(function() return container[key] end)
+			if not ok or point == nil or pointFrom(point) == nil then break end
+			consider(key, point)
+		end
+	end
+	table.sort(keys)
+	if #keys < 2 then return nil, closed end
+	local out = {}
+	for _, key in ipairs(keys) do
+		local ok, point = pcall(function() return container[key] end)
+		local shaped = ok and pointFrom(point) or nil
+		if shaped then out[#out + 1] = shaped end
+	end
+	if #out < 2 then return nil, closed end
+	return out, closed
+end
+
+function PathStroke.parsePolyline(value)
+	if value == nil then return nil, false end
+	local closed = false
+	local current = value
+	for _ = 1, 3 do
+		if type(current) ~= "table" and type(current) ~= "userdata" then break end
+		local ok, inner = pcall(function() return current.Value end)
+		if ok and inner ~= nil and type(inner) ~= "number" and inner ~= current then
+			current = inner
+		else
+			break
+		end
+	end
+	if type(current) == "table" or type(current) == "userdata" then
+		local okClosed, flag = pcall(function() return current.Closed or current.closed end)
+		if okClosed and flag == true then closed = true end
+		local okPts, inner = pcall(function() return current.Points or current.points end)
+		if okPts and (type(inner) == "table" or type(inner) == "userdata") then
+			current = inner
+		end
+	end
+	local points, listClosed = listFrom(current)
+	if points then return points, closed or listClosed end
+	-- A connected polygon stores its line in a spline. Any index of that
+	-- spline returns the whole point list, not one point.
+	if type(current) == "table" or type(current) == "userdata" then
+		local ok, nested = pcall(function() return current[1] end)
+		if ok and nested ~= nil and nested ~= current then
+			local nestedPoints, nestedClosed = listFrom(nested)
+			if nestedPoints then return nestedPoints, closed or nestedClosed end
+		end
+	end
+	return nil, closed
+end
+
+function PathStroke.sampleShape(shape)
+	if shape == nil then return nil, false end
+	pcall(function() shape:CalcLength() end)
+	local function at(t)
+		local ok, point, second = pcall(function() return shape:GetPointOnPath(t) end)
+		if not ok or point == nil then return nil end
+		if type(point) == "number" and type(second) == "number" then return point, second end
+		local x = component(point, { "X", "x" }, 1, nil)
+		local y = component(point, { "Y", "y" }, 2, nil)
+		if x == nil or y == nil then return nil end
+		return x, y
+	end
+	local x0 = at(0)
+	local x1 = at(1)
+	if x0 == nil or x1 == nil then return nil, false end
+	local span, prevX, prevY = 0, at(0)
+	for i = 1, 24 do
+		local x, y = at(i / 24)
+		if x then
+			local dx, dy = x - prevX, y - prevY
+			span = span + math.sqrt(dx * dx + dy * dy)
+			prevX, prevY = x, y
+		end
+	end
+	if span < 1e-6 then return nil, false end
+	local steps = math.floor(span * 1920 / 1.25)
+	if steps < 16 then steps = 16 end
+	if steps > 4000 then steps = 4000 end
+	local points = {}
+	for i = 0, steps do
+		local x, y = at(i / steps)
+		if x then
+			points[#points + 1] = { x = x, y = y, lx = 0, ly = 0, rx = 0, ry = 0 }
+		end
+	end
+	if #points < 2 then return nil, false end
+	local closed = false
+	pcall(function()
+		if shape.Closed == true or shape.closed == true then closed = true end
+	end)
+	local asPixels = false
+	for i = 1, #points do
+		if math.abs(points[i].x) > 8 or math.abs(points[i].y) > 8 then
+			asPixels = true
+			break
+		end
+	end
+	return points, closed, asPixels
+end
+
+if FuRegisterClass == nil then
+	return PathStroke
+end
+
+local TEXT = {
+	en = {
+		node = "Path Stroke", category = "Fuses\\Path",
+		description = "Tapered stroke along a path. Fusion fills the outline.",
+		path = "Path", polyline = "Polyline", range = "Range",
+		apply = "Apply", applyHint = "Connect a path, then press Apply.",
+		position = "Position", length = "Length", taperIn = "Taper In", taperOut = "Taper Out",
+		startWidth = "Start Width %", endWidth = "End Width %", thin = "Thin", thick = "Thick", thickness = "Thickness %", middle = "Middle Width %", middleAt = "Middle Position",
+		point1Width = "Point 1 Width %", point1At = "Point 1 Position",
+		point2Width = "Point 2 Width %", point2At = "Point 2 Position",
+		point3Width = "Point 3 Width %", point3At = "Point 3 Position",
+		pointCount = "Mid Points", points0 = "None", points1 = "1", points2 = "2", points3 = "3",
+		look = "Stroke", match = "Match Path Width", width = "Width",
+		cap = "Start Cap", endCap = "End Cap", round = "Round", flat = "Flat", opacity = "Opacity",
+		center = "Center", size = "Size", angle = "Angle",
+		color = "Color", red = "Red", green = "Green", blue = "Blue", colorName = "Color",
+	},
+	ja = {
+		node = "線の塗り", category = "Fuses\\線",
+		description = "太さの変わる線。輪郭だけ計算し、塗りは Fusion に任せる。",
+		path = "パス", polyline = "ポリライン", range = "範囲",
+		apply = "反映", applyHint = "パスをつないでから、反映を押す。",
+		position = "位置", length = "長さ", taperIn = "入り", taperOut = "抜き",
+		startWidth = "始点の太さ％", endWidth = "終点の太さ％", thin = "細い", thick = "太い", thickness = "太さ％", middle = "真ん中の太さ％", middleAt = "真ん中の位置",
+		point1Width = "ポイント1の太さ％", point1At = "ポイント1の位置",
+		point2Width = "ポイント2の太さ％", point2At = "ポイント2の位置",
+		point3Width = "ポイント3の太さ％", point3At = "ポイント3の位置",
+		pointCount = "ポイント数", points0 = "なし", points1 = "1", points2 = "2", points3 = "3",
+		look = "線", match = "線幅をパスに合わせる", width = "線幅（px）",
+		cap = "始点の端", endCap = "終点の端", round = "丸", flat = "直角", opacity = "不透明度",
+		center = "中心", size = "拡大", angle = "回転",
+		color = "色", red = "赤", green = "緑", blue = "青", colorName = "線の色",
+	},
+	zh = {
+		node = "路径描边", category = "Fuses\\路径",
+		description = "沿路径改变粗细。只计算轮廓，由 Fusion 填充。",
+		path = "路径", polyline = "折线", range = "范围",
+		apply = "应用", applyHint = "先连接路径，再按应用。",
+		position = "位置", length = "长度", taperIn = "入", taperOut = "出",
+		startWidth = "起点粗细％", endWidth = "终点粗细％", thin = "细", thick = "粗", thickness = "粗细％", middle = "中段粗细％", middleAt = "中段位置",
+		point1Width = "点1粗细％", point1At = "点1位置",
+		point2Width = "点2粗细％", point2At = "点2位置",
+		point3Width = "点3粗细％", point3At = "点3位置",
+		pointCount = "中间点数", points0 = "无", points1 = "1", points2 = "2", points3 = "3",
+		look = "线条", match = "匹配路径宽度", width = "宽度",
+		cap = "起点端", endCap = "终点端", round = "圆", flat = "平", opacity = "不透明度",
+		center = "中心", size = "大小", angle = "角度",
+		color = "颜色", red = "红", green = "绿", blue = "蓝", colorName = "颜色",
+	},
+	es = {
+		node = "Trazo de ruta", category = "Fuses\\Trazo",
+		description = "Trazo de grosor variable. Fusion rellena el contorno.",
+		path = "Trazado", polyline = "Polilínea", range = "Rango",
+		apply = "Aplicar", applyHint = "Conecta el trazado y pulsa Aplicar.",
+		position = "Posición", length = "Longitud", taperIn = "Entrada", taperOut = "Salida",
+		startWidth = "Grosor inicial %", endWidth = "Grosor final %", thin = "Fino", thick = "Grueso", thickness = "Grosor %", middle = "Grosor central %", middleAt = "Posición central",
+		point1Width = "Grosor punto 1 %", point1At = "Posición punto 1",
+		point2Width = "Grosor punto 2 %", point2At = "Posición punto 2",
+		point3Width = "Grosor punto 3 %", point3At = "Posición punto 3",
+		pointCount = "Puntos intermedios", points0 = "Ninguno", points1 = "1", points2 = "2", points3 = "3",
+		look = "Trazo", match = "Igualar ancho del trazado", width = "Ancho",
+		cap = "Extremo inicial", endCap = "Extremo final", round = "Redondo", flat = "Plano", opacity = "Opacidad",
+		center = "Centro", size = "Tamaño", angle = "Ángulo",
+		color = "Color", red = "Rojo", green = "Verde", blue = "Azul", colorName = "Color",
+	},
+	pt = {
+		node = "Traço do caminho", category = "Fuses\\Traço",
+		description = "Traço de espessura variável. O Fusion preenche o contorno.",
+		path = "Traçado", polyline = "Polilinha", range = "Intervalo",
+		apply = "Aplicar", applyHint = "Ligue o traçado e prima Aplicar.",
+		position = "Posição", length = "Comprimento", taperIn = "Entrada", taperOut = "Saída",
+		startWidth = "Espessura inicial %", endWidth = "Espessura final %", thin = "Fino", thick = "Grosso", thickness = "Espessura %", middle = "Espessura do meio %", middleAt = "Posição do meio",
+		point1Width = "Espessura ponto 1 %", point1At = "Posição ponto 1",
+		point2Width = "Espessura ponto 2 %", point2At = "Posição ponto 2",
+		point3Width = "Espessura ponto 3 %", point3At = "Posição ponto 3",
+		pointCount = "Pontos do meio", points0 = "Nenhum", points1 = "1", points2 = "2", points3 = "3",
+		look = "Traço", match = "Igualar largura do traçado", width = "Largura",
+		cap = "Ponta inicial", endCap = "Ponta final", round = "Redondo", flat = "Reto", opacity = "Opacidade",
+		center = "Centro", size = "Tamanho", angle = "Ângulo",
+		color = "Cor", red = "Vermelho", green = "Verde", blue = "Azul", colorName = "Cor",
+	},
+	fr = {
+		node = "Trait de tracé", category = "Fuses\\Tracé",
+		description = "Trait d'épaisseur variable. Fusion remplit le contour.",
+		path = "Tracé", polyline = "Polyligne", range = "Plage",
+		apply = "Appliquer", applyHint = "Reliez le tracé, puis cliquez sur Appliquer.",
+		position = "Position", length = "Longueur", taperIn = "Entrée", taperOut = "Sortie",
+		startWidth = "Épaisseur début %", endWidth = "Épaisseur fin %", thin = "Mince", thick = "Épais", thickness = "Épaisseur %", middle = "Épaisseur du milieu %", middleAt = "Position du milieu",
+		point1Width = "Épaisseur point 1 %", point1At = "Position point 1",
+		point2Width = "Épaisseur point 2 %", point2At = "Position point 2",
+		point3Width = "Épaisseur point 3 %", point3At = "Position point 3",
+		pointCount = "Points du milieu", points0 = "Aucun", points1 = "1", points2 = "2", points3 = "3",
+		look = "Trait", match = "Adapter à la largeur du tracé", width = "Largeur",
+		cap = "Extrémité début", endCap = "Extrémité fin", round = "Rond", flat = "Plat", opacity = "Opacité",
+		center = "Centre", size = "Taille", angle = "Angle",
+		color = "Couleur", red = "Rouge", green = "Vert", blue = "Bleu", colorName = "Couleur",
+	},
+	ru = {
+		node = "Обводка контура", category = "Fuses\\Обводка",
+		description = "Линия переменной толщины. Fusion заливает контур.",
+		path = "Контур", polyline = "Полилиния", range = "Диапазон",
+		apply = "Применить", applyHint = "Подключите контур и нажмите «Применить».",
+		position = "Позиция", length = "Длина", taperIn = "Вход", taperOut = "Выход",
+		startWidth = "Толщина начала %", endWidth = "Толщина конца %", thin = "Тонкий", thick = "Толстый", thickness = "Толщина %", middle = "Толщина середины %", middleAt = "Позиция середины",
+		point1Width = "Толщина точки 1 %", point1At = "Позиция точки 1",
+		point2Width = "Толщина точки 2 %", point2At = "Позиция точки 2",
+		point3Width = "Толщина точки 3 %", point3At = "Позиция точки 3",
+		pointCount = "Промежуточные точки", points0 = "Нет", points1 = "1", points2 = "2", points3 = "3",
+		look = "Обводка", match = "Как у контура", width = "Ширина",
+		cap = "Начало", endCap = "Конец", round = "Круглый", flat = "Плоский", opacity = "Непрозрачность",
+		center = "Центр", size = "Размер", angle = "Угол",
+		color = "Цвет", red = "Красный", green = "Зелёный", blue = "Синий", colorName = "Цвет",
+	},
+	th = {
+		node = "เส้นถม", category = "Fuses\\เส้นทาง",
+		description = "เส้นที่ความหนาเปลี่ยน Fusion เป็นคนเติมด้านใน",
+		path = "เส้นทาง", polyline = "โพลีไลน์", range = "ช่วง",
+		apply = "ใช้เส้น", applyHint = "ต่อเส้นทาง แล้วกดใช้เส้น",
+		position = "ตำแหน่ง", length = "ความยาว", taperIn = "เข้า", taperOut = "ออก",
+		startWidth = "ความหนาต้น %", endWidth = "ความหนาท้าย %", thin = "เรียว", thick = "หนา", thickness = "ความหนา %", middle = "ความหนากลาง %", middleAt = "ตำแหน่งกลาง",
+		point1Width = "ความหนาจุด 1 %", point1At = "ตำแหน่งจุด 1",
+		point2Width = "ความหนาจุด 2 %", point2At = "ตำแหน่งจุด 2",
+		point3Width = "ความหนาจุด 3 %", point3At = "ตำแหน่งจุด 3",
+		pointCount = "จำนวนจุดกลาง", points0 = "ไม่มี", points1 = "1", points2 = "2", points3 = "3",
+		look = "เส้น", match = "ให้หนาเท่าเส้นทาง", width = "ความหนา",
+		cap = "ปลายต้น", endCap = "ปลายท้าย", round = "กลม", flat = "ตัดตรง", opacity = "ความทึบ",
+		center = "จุดศูนย์กลาง", size = "ขนาด", angle = "มุม",
+		color = "สี", red = "แดง", green = "เขียว", blue = "น้ำเงิน", colorName = "สี",
+	},
+	vi = {
+		node = "Nét tô", category = "Fuses\\Nét",
+		description = "Nét đổi độ dày. Fusion tô phần trong của đường viền.",
+		path = "Đường", polyline = "Đa tuyến", range = "Phạm vi",
+		apply = "Áp dụng", applyHint = "Nối đường, rồi bấm Áp dụng.",
+		position = "Vị trí", length = "Độ dài", taperIn = "Vào", taperOut = "Ra",
+		startWidth = "Độ dày đầu %", endWidth = "Độ dày cuối %", thin = "Mỏng", thick = "Dày", thickness = "Độ dày %", middle = "Độ dày giữa %", middleAt = "Vị trí giữa",
+		point1Width = "Độ dày điểm 1 %", point1At = "Vị trí điểm 1",
+		point2Width = "Độ dày điểm 2 %", point2At = "Vị trí điểm 2",
+		point3Width = "Độ dày điểm 3 %", point3At = "Vị trí điểm 3",
+		pointCount = "Số điểm giữa", points0 = "Không", points1 = "1", points2 = "2", points3 = "3",
+		look = "Nét", match = "Khớp độ dày đường", width = "Độ dày",
+		cap = "Đầu đường", endCap = "Cuối đường", round = "Tròn", flat = "Phẳng", opacity = "Độ đục",
+		center = "Tâm", size = "Kích thước", angle = "Góc",
+		color = "Màu", red = "Đỏ", green = "Lục", blue = "Lam", colorName = "Màu",
+	},
+	ko = {
+		node = "패스 선", category = "Fuses\\패스",
+		description = "굵기가 바뀌는 선. 윤곽만 계산하고 채우기는 Fusion이 한다.",
+		path = "패스", polyline = "폴리라인", range = "범위",
+		apply = "적용", applyHint = "패스를 연결한 뒤 적용을 누르세요.",
+		position = "위치", length = "길이", taperIn = "인", taperOut = "아웃",
+		startWidth = "시작 두께 %", endWidth = "끝 두께 %", thin = "가늘게", thick = "굵게", thickness = "두께 %", middle = "가운데 두께 %", middleAt = "가운데 위치",
+		point1Width = "포인트 1 두께 %", point1At = "포인트 1 위치",
+		point2Width = "포인트 2 두께 %", point2At = "포인트 2 위치",
+		point3Width = "포인트 3 두께 %", point3At = "포인트 3 위치",
+		pointCount = "중간 점 수", points0 = "없음", points1 = "1", points2 = "2", points3 = "3",
+		look = "선", match = "패스 두께 맞추기", width = "두께",
+		cap = "시작", endCap = "끝", round = "둥글게", flat = "직각", opacity = "불투명도",
+		center = "중심", size = "크기", angle = "각도",
+		color = "색", red = "빨강", green = "초록", blue = "파랑", colorName = "색",
+	},
+}
+
+local function uiLanguage()
+	local lang
+	pcall(function()
+		if fusion ~= nil then lang = fusion:GetPrefs("Global.UserInterface.Language") end
+	end)
+	if type(lang) ~= "string" or lang == "" or lang:lower() == "auto" then
+		local root = os.getenv("APPDATA")
+		if root then
+			local file = io.open(root .. "\\Blackmagic Design\\DaVinci Resolve\\Preferences\\config.user.xml", "r")
+			if file then
+				local text = file:read("*a") or ""
+				file:close()
+				lang = text:match("<Language>([^<]+)</Language>")
+			end
+		end
+	end
+	lang = type(lang) == "string" and lang:lower() or "en"
+	if lang:find("ja", 1, true) or lang == "jp" or lang:find("japanese", 1, true) then return "ja" end
+	if lang:find("zh", 1, true) or lang:find("chinese", 1, true) then return "zh" end
+	if lang:find("ko", 1, true) or lang:find("korean", 1, true) then return "ko" end
+	if lang:find("es", 1, true) or lang:find("spanish", 1, true) then return "es" end
+	if lang:find("pt", 1, true) or lang:find("portu", 1, true) then return "pt" end
+	if lang:find("fr", 1, true) or lang:find("french", 1, true) then return "fr" end
+	if lang:find("ru", 1, true) or lang:find("russian", 1, true) then return "ru" end
+	if lang:find("th", 1, true) or lang:find("thai", 1, true) then return "th" end
+	if lang:find("vi", 1, true) or lang:find("viet", 1, true) then return "vi" end
+	return "en"
+end
+
+local T = TEXT[uiLanguage()] or TEXT.en
+local KNOWN_NAMES = { PathStroke = true }
+for _, pack in pairs(TEXT) do
+	KNOWN_NAMES[pack.node] = true
+end
+local nameAdopted = false
+local function adoptName()
+	if nameAdopted then return end
+	nameAdopted = true
+	pcall(function()
+		local name = self.Name
+		if name ~= T.node and KNOWN_NAMES[name] then
+			self:SetAttrs({ TOOLS_Name = T.node })
+		end
+	end)
+end
+
+FuRegisterClass("PathStroke", CT_Tool, {
+	REGS_Name = T.node,
+	REGS_Category = T.category,
+	REGS_OpIconString = "Ps",
+	REGS_OpDescription = T.description,
+	REG_OpNoMask = true,
+	REG_NoBlendCtrls = true,
+	REG_NoObjMatCtrls = true,
+	REG_NoMotionBlurCtrls = true,
+	REG_TimeVariant = true,
+	REG_Fuse_NoReload = true,
+	REG_Version = 5,
+})
+
+local function slider(name, id, default, lo, hi, hardLo, hardHi)
+	return self:AddInput(name, id, {
+		LINKID_DataType = "Number",
+		INPID_InputControl = "SliderControl",
+		INP_Default = default,
+		INP_MinScale = lo,
+		INP_MaxScale = hi,
+		INP_MinAllowed = hardLo,
+		INP_MaxAllowed = hardHi,
+	})
+end
+
+local function asNumber(value)
+	if type(value) == "number" then return value end
+	local kind = type(value)
+	if kind ~= "table" and kind ~= "userdata" and kind ~= "cdata" then return nil end
+	local ok, inner = pcall(function() return value.Value end)
+	if ok and type(inner) == "number" then return inner end
+	return nil
+end
+
+local function inputId(input)
+	local ok, attrs = pcall(function() return input:GetAttrs() end)
+	if ok and type(attrs) == "table" then return attrs.INPS_ID end
+	return nil
+end
+
+local function numberOf(input, req, fallback)
+	local number
+	local ok, value = pcall(function() return input:GetValue(req) end)
+	if ok then number = asNumber(value) end
+	if number == nil then
+		local id = inputId(input)
+		if id ~= nil then
+			local okRead, stored = pcall(function() return self:GetInput(id, req.Time) end)
+			if okRead then number = asNumber(stored) end
+		end
+	end
+	if number == nil then return fallback end
+	return number
+end
+
+local function axis(value, names, index, fallback)
+	if value == nil then return fallback end
+	local ok, got = pcall(function()
+		for _, name in ipairs(names) do
+			local field = value[name]
+			if type(field) == "number" then return field end
+			if type(field) == "table" or type(field) == "userdata" or type(field) == "cdata" then
+				local inner = field.Value
+				if type(inner) == "number" then return inner end
+			end
+		end
+		if type(value[index]) == "number" then return value[index] end
+		return nil
+	end)
+	if ok and type(got) == "number" then return got end
+	return fallback
+end
+
+local function pointOf(input, req, x, y)
+	local value
+	local ok, got = pcall(function() return input:GetValue(req) end)
+	if ok and got ~= nil and type(got) ~= "number" then value = got end
+	if value == nil then
+		local id = inputId(input)
+		if id ~= nil then
+			local okRead, stored = pcall(function() return self:GetInput(id, req.Time) end)
+			if okRead and stored ~= nil and type(stored) ~= "number" then value = stored end
+		end
+	end
+	if value == nil then return x, y end
+	return axis(value, { "X", "x" }, 1, x), axis(value, { "Y", "y" }, 2, y)
+end
+
+local function connectedTool(input)
+	if input == nil then return nil end
+	local ok, output = pcall(function() return input:GetConnectedOutput() end)
+	if not ok or output == nil then return nil end
+	local okTool, tool = pcall(function() return output:GetTool() end)
+	if okTool and tool ~= nil then return tool end
+	return nil
+end
+
+local function toolFromInput(input)
+	local tool = connectedTool(input)
+	if tool then return tool end
+	if input == nil then return nil end
+	local ok, found = pcall(function() return input:GetSourceTool() end)
+	if ok and found ~= nil then return found end
+	return nil
+end
+
+local MIRROR_BODY = [[
+if tool == nil then return end
+local function inp(id)
+	for _, item in pairs(tool:GetInputList()) do
+		local attrs = item:GetAttrs()
+		if attrs and tostring(attrs.INPS_ID) == id then return item end
+	end
+end
+local path = inp("Path")
+if path == nil then return end
+local attrs = path:GetAttrs()
+if not (attrs and attrs.INPB_Connected) then return end
+local output = path:GetConnectedOutput()
+local source = output and output:GetTool() or nil
+if source == nil or type(source.Name) ~= "string" then return end
+local name = source.Name
+if name:match("^[%w_]+$") == nil then return end
+local function owned(current, pattern)
+	return current == "" or current:match(pattern) ~= nil
+end
+local function set(id, text, pattern)
+	local item = inp(id)
+	if item == nil then return end
+	local current = item:GetExpression() or ""
+	if current == text then return end
+	if not force and current ~= "" then return end
+	if force and not owned(current, pattern) then return end
+	item:SetExpression(text)
+end
+set("Polyline", name .. ".Polyline", "^[%w_]+%.Polyline$")
+set("Center", name .. ".Center", "^[%w_]+%.Center$")
+set("Size", name .. ".Size", "^[%w_]+%.Size$")
+set("Angle", name .. ".ZRotation", "^[%w_]+%.ZRotation$")
+set("Width", name .. ".BorderWidth * " .. name .. ".MaskWidth", "^[%w_]+%.BorderWidth %* [%w_]+%.MaskWidth$")
+]]
+
+local APPLY_BUTTON = [[
+if not tool then tool = comp.ActiveTool end
+if tool == nil then return end
+comp:StartUndo("Apply path")
+pcall(function()
+	local path = tool.Path
+	if path == nil then return end
+	local attrs = path:GetAttrs()
+	if not (attrs and attrs.INPB_Connected) then return end
+	local output = path:GetConnectedOutput()
+	local source = output and output:GetTool() or nil
+	if source == nil or type(source.Name) ~= "string" then return end
+	local name = source.Name
+	if name:match("^[%w_]+$") == nil then return end
+	local function current(input)
+		local value = input:GetExpression()
+		if value == nil then return "" end
+		return tostring(value)
+	end
+	local function set(input, text)
+		if input == nil or current(input) == text then return end
+		input:SetExpression(text)
+	end
+	set(tool.Polyline, name .. ".Polyline")
+	set(tool.Center, name .. ".Center")
+	set(tool.Size, name .. ".Size")
+	set(tool.Angle, name .. ".ZRotation")
+	set(tool.Width, name .. ".BorderWidth * " .. name .. ".MaskWidth")
+end)
+comp:EndUndo(true)
+]]
+
+local function queueMirror(force)
+	pcall(function()
+		local mine = self.Name
+		if type(mine) ~= "string" or mine == "" or mine:find("['\r\n\\]") then return end
+		local code = "local mine = '" .. mine:gsub("\\", "\\\\"):gsub("'", "\\'") .. "'\n"
+			.. "local force = " .. (force and "true" or "false") .. "\n"
+			.. "local tool = comp:FindTool(mine)\n"
+			.. MIRROR_BODY
+		self.Comp:Execute(code)
+	end)
+end
+
+local function toolNumber(tool, name, time, fallback)
+	if tool == nil then return fallback end
+	local ok, value = pcall(function() return tool:GetInput(name, time) end)
+	if ok and type(value) == "number" then return value end
+	return fallback
+end
+
+function Create()
+	InPath = self:AddInput(T.path, "Path", {
+		LINKID_DataType = "Mask",
+		LINK_Main = 1,
+		INP_Required = false,
+		INP_DoNotifyChanged = true,
+	})
+	self:AddInput(T.applyHint, "ApplyHint", {
+		LINKID_DataType = "Text",
+		INPID_InputControl = "LabelControl",
+		INP_External = false,
+		INP_Passive = true,
+	})
+	InApply = self:AddInput(T.apply, "Apply", {
+		LINKID_DataType = "Number",
+		INPID_InputControl = "ButtonControl",
+		INP_External = false,
+		INP_Integer = true,
+		INP_DoNotifyChanged = true,
+		ICD_Width = 1.0,
+		BTNCS_Execute = APPLY_BUTTON,
+		INPS_ExecuteOnChange = APPLY_BUTTON,
+	})
+	pcall(function()
+		InApply:SetAttrs({
+			BTNCS_Execute = APPLY_BUTTON,
+			INPS_ExecuteOnChange = APPLY_BUTTON,
+		})
+	end)
+	InPoly = self:AddInput(T.polyline, "Polyline", {
+		LINKID_DataType = "Polyline",
+		INP_Required = false,
+		IC_Visible = false,
+	})
+	self:BeginControlNest(T.range, "Range", true)
+	InPosition = slider(T.position, "Position", 0, 0, 1, -1, 2)
+	InLength = slider(T.length, "Length", 1, 0, 1, 0, 1)
+	InStartWidth = slider(T.startWidth, "StartWidth", 100, 0, 400, 0, 800)
+	InPointCount = self:AddInput(T.pointCount, "PointCount", {
+		LINKID_DataType = "Number",
+		INPID_InputControl = "ComboControl",
+		INP_Default = 1, INP_Integer = true,
+		{ CCS_AddString = T.points0 },
+		{ CCS_AddString = T.points1 },
+		{ CCS_AddString = T.points2 },
+		{ CCS_AddString = T.points3 },
+	})
+	InPoint1Width = slider(T.point1Width, "Point1Width", 100, 0, 400, 0, 800)
+	InPoint1At = slider(T.point1At, "Point1At", 0.25, 0, 1, 0, 1)
+	InPoint2Width = slider(T.point2Width, "Point2Width", 100, 0, 400, 0, 800)
+	InPoint2At = slider(T.point2At, "Point2At", 0.5, 0, 1, 0, 1)
+	InPoint3Width = slider(T.point3Width, "Point3Width", 100, 0, 400, 0, 800)
+	InPoint3At = slider(T.point3At, "Point3At", 0.75, 0, 1, 0, 1)
+	InEndWidth = slider(T.endWidth, "EndWidth", 100, 0, 400, 0, 800)
+	InFadeIn = slider(T.taperIn, "FadeIn", 0, 0, 0.5, 0, 1)
+	InFadeOut = slider(T.taperOut, "FadeOut", 0, 0, 0.5, 0, 1)
+	InMidWidth = slider(T.middle, "MidWidth", 100, 0, 400, 0, 800)
+	InMiddleAt = slider(T.middleAt, "MiddleAt", 0.5, 0, 1, 0, 1)
+	pcall(function()
+		InMidWidth:SetAttrs({ IC_Visible = false })
+		InMiddleAt:SetAttrs({ IC_Visible = false })
+	end)
+	InStartTaper = self:AddInput("StartTaper", "StartTaper", {
+		LINKID_DataType = "Number",
+		INPID_InputControl = "ComboControl",
+		INP_Default = 0, INP_Integer = true, IC_Visible = false,
+		{ CCS_AddString = T.thin }, { CCS_AddString = T.thick },
+	})
+	InEndTaper = self:AddInput("EndTaper", "EndTaper", {
+		LINKID_DataType = "Number",
+		INPID_InputControl = "ComboControl",
+		INP_Default = 0, INP_Integer = true, IC_Visible = false,
+		{ CCS_AddString = T.thin }, { CCS_AddString = T.thick },
+	})
+	InThickness = slider(T.thickness, "Thickness", 200, 100, 400, 100, 800)
+	InMiddle = slider("Middle", "Middle", 1, 0, 1, 0, 1)
+	self:EndControlNest()
+	self:BeginControlNest(T.look, "Look", true)
+	InMatchWidth = self:AddInput(T.match, "MatchWidth", {
+		LINKID_DataType = "Number",
+		INPID_InputControl = "CheckboxControl",
+		INP_Integer = true, INP_Default = 1, IC_Visible = false,
+	})
+	InWidth = self:AddInput(T.width, "Width", {
+		LINKID_DataType = "Number",
+		INPID_InputControl = "SliderControl",
+		INP_Default = 15, INP_MinScale = 0, INP_MaxScale = 64,
+		INP_MinAllowed = 0, INP_MaxAllowed = 500, IC_Visible = false,
+	})
+	InCap = self:AddInput(T.cap, "Cap", {
+		LINKID_DataType = "Number",
+		INPID_InputControl = "ComboControl",
+		INP_Default = 0, INP_Integer = true,
+		{ CCS_AddString = T.round }, { CCS_AddString = T.flat },
+	})
+	InEndCap = self:AddInput(T.endCap, "EndCap", {
+		LINKID_DataType = "Number",
+		INPID_InputControl = "ComboControl",
+		INP_Default = 0, INP_Integer = true,
+		{ CCS_AddString = T.round }, { CCS_AddString = T.flat },
+	})
+	InOpacity = slider(T.opacity, "Opacity", 1, 0, 1, 0, 1)
+	self:EndControlNest()
+	InCenter = self:AddInput(T.center, "Center", {
+		LINKID_DataType = "Point",
+		INPID_InputControl = "OffsetControl",
+		INP_DefaultX = 0.5, INP_DefaultY = 0.5, IC_Visible = false,
+	})
+	InSize = self:AddInput(T.size, "Size", {
+		LINKID_DataType = "Number",
+		INPID_InputControl = "SliderControl",
+		INP_Default = 1, INP_MinScale = 0, INP_MaxScale = 2,
+		INP_MinAllowed = 0, INP_MaxAllowed = 10, IC_Visible = false,
+	})
+	InAngle = self:AddInput(T.angle, "Angle", {
+		LINKID_DataType = "Number",
+		INPID_InputControl = "SliderControl",
+		INP_Default = 0, INP_MinScale = -180, INP_MaxScale = 180,
+		INP_MinAllowed = -3600, INP_MaxAllowed = 3600, IC_Visible = false,
+	})
+	self:BeginControlNest(T.color, "Color", true)
+	InRed = self:AddInput(T.red, "Red", {
+		LINKID_DataType = "Number", INPID_InputControl = "ColorControl",
+		ICS_Name = T.colorName, IC_ControlGroup = 1, IC_ControlID = 0, INP_Default = 1,
+	})
+	InGreen = self:AddInput(T.green, "Green", {
+		LINKID_DataType = "Number", INPID_InputControl = "ColorControl",
+		ICS_Name = T.colorName, IC_ControlGroup = 1, IC_ControlID = 1, INP_Default = 1,
+	})
+	InBlue = self:AddInput(T.blue, "Blue", {
+		LINKID_DataType = "Number", INPID_InputControl = "ColorControl",
+		ICS_Name = T.colorName, IC_ControlGroup = 1, IC_ControlID = 2, INP_Default = 1,
+	})
+	self:EndControlNest()
+	OutImage = self:AddOutput("Output", "Output", {
+		LINKID_DataType = "Image",
+		LINK_Main = 1,
+	})
+	hidePulledInputs()
+	revealWidthControls()
+end
+
+local function inputIdentity(input)
+	local id
+	pcall(function() id = input:GetAttrs().INPS_ID end)
+	return id
+end
+
+function hidePulledInputs()
+	pcall(function()
+		local hidden = {
+			Polyline = true, MatchWidth = true, Width = true,
+			Center = true, Size = true, Angle = true,
+			StartTaper = true, EndTaper = true, Thickness = true, Middle = true,
+			MidWidth = true, MiddleAt = true,
+		}
+		for _, item in pairs(self:GetInputList()) do
+			if hidden[inputIdentity(item)] then
+				pcall(function() item:SetAttrs({ IC_Visible = false }) end)
+				pcall(function() item:HideWindowControls(true) end)
+				pcall(function() item:HideViewControls(true) end)
+			end
+		end
+	end)
+end
+
+local function showControl(input, shown)
+	pcall(function()
+		input:SetAttrs({ IC_Visible = shown })
+		if input.HideWindowControls then input:HideWindowControls(not shown) end
+	end)
+end
+
+function revealWidthControls(count)
+	if count == nil then
+		count = 1
+		pcall(function()
+			local time = self.Comp and self.Comp.CurrentTime or 0
+			local n = asNumber(self:GetInput("PointCount", time))
+			if type(n) == "number" then count = math.floor(n + 0.5) end
+		end)
+	end
+	count = clamp(count, 0, 3)
+	showControl(InStartWidth, true)
+	showControl(InPointCount, true)
+	showControl(InPoint1Width, count >= 1)
+	showControl(InPoint1At, count >= 1)
+	showControl(InPoint2Width, count >= 2)
+	showControl(InPoint2At, count >= 2)
+	showControl(InPoint3Width, count >= 3)
+	showControl(InPoint3At, count >= 3)
+	showControl(InEndWidth, true)
+	showControl(InFadeIn, true)
+	showControl(InFadeOut, true)
+	showControl(InMidWidth, false)
+	showControl(InMiddleAt, false)
+	showControl(InStartTaper, false)
+	showControl(InEndTaper, false)
+	showControl(InThickness, false)
+	showControl(InMiddle, false)
+end
+
+local function showTaperControls()
+	revealWidthControls()
+end
+
+local function initEndCap()
+	pcall(function()
+		if self:GetData("PathStroke.EndCapInit") == 1 then return end
+		self:SetData("PathStroke.EndCapInit", 1)
+		local time = self.Comp and self.Comp.CurrentTime or 0
+		local cap = self:GetInput("Cap", time)
+		local number = asNumber(cap)
+		if number == nil then return end
+		self:SetInput("EndCap", number)
+	end)
+end
+
+function OnAddToFlow()
+	hidePulledInputs()
+	initEndCap()
+	showTaperControls()
+	queueMirror(false)
+end
+
+function NotifyChanged(inp, param, time)
+	local id = inputIdentity(inp)
+	if id == "PointCount" then
+		revealWidthControls()
+		return
+	end
+	if id ~= "Path" and id ~= "Apply" then return end
+	hidePulledInputs()
+	revealWidthControls()
+	queueMirror(true)
+end
+
+local function makeImage(req)
+	local w = Width
+	local h = Height
+	if type(w) ~= "number" or w < 1 then
+		local ok, value = pcall(function() return self.Comp:GetPrefs("Comp.FrameFormat.Width") end)
+		w = (ok and type(value) == "number" and value > 0) and value or 1920
+	end
+	if type(h) ~= "number" or h < 1 then
+		local ok, value = pcall(function() return self.Comp:GetPrefs("Comp.FrameFormat.Height") end)
+		h = (ok and type(value) == "number" and value > 0) and value or 1080
+	end
+	w = math.floor(w)
+	h = math.floor(h)
+	local aspectX = (type(XAspect) == "number" and XAspect > 0) and XAspect or 1
+	local aspectY = (type(YAspect) == "number" and YAspect > 0) and YAspect or 1
+	local img = Image({
+		IMG_Document = self.Comp,
+		{ IMG_Channel = "Red" },
+		{ IMG_Channel = "Green" },
+		{ IMG_Channel = "Blue" },
+		{ IMG_Channel = "Alpha" },
+		IMG_Width = w,
+		IMG_Height = h,
+		IMG_XScale = aspectX,
+		IMG_YScale = aspectY,
+		IMAT_OriginalWidth = w,
+		IMAT_OriginalHeight = h,
+		IMG_Depth = 8,
+		IMG_Quality = true,
+	})
+	img:Fill(Pixel({ R = 0, G = 0, B = 0, A = 0 }))
+	return img, w, h, aspectX, aspectY
+end
+
+local function briefShape(value)
+	local kind = type(value)
+	if kind ~= "table" and kind ~= "userdata" then return kind end
+	return kind
+end
+
+local function shapeFromRaw(raw)
+	local ok, points, closed = pcall(PathStroke.parsePolyline, raw)
+	if ok and points then return points, closed, false end
+	local okSample, sampled, sampledClosed, sampledPixels = pcall(PathStroke.sampleShape, raw)
+	if okSample and sampled then return sampled, sampledClosed, sampledPixels == true end
+	return nil, false, false
+end
+
+local function sourceShape(req)
+	local tool = toolFromInput(InPath) or toolFromInput(InPoly)
+	if tool == nil then
+		local okSource, found = pcall(function() return self:GetSourceTool("Path") end)
+		if okSource and found ~= nil then tool = found end
+	end
+	local points, closed, note, asPixels = nil, false, "none", false
+	if tool then
+		local reads = {
+			function() return tool:GetInput("Polyline", req.Time) end,
+			function() return tool:GetInput("Polyline") end,
+			function() return tool.Polyline end,
+		}
+		for _, read in ipairs(reads) do
+			local ok, got = pcall(read)
+			if ok and got ~= nil then
+				local parsed, parsedClosed, parsedPixels = shapeFromRaw(got)
+				if parsed then
+					points, closed, asPixels = parsed, parsedClosed, parsedPixels
+					break
+				end
+			end
+		end
+		if points then note = "tool" end
+	end
+	if not points then
+		local ok, raw = pcall(function() return InPoly:GetValue(req) end)
+		if ok and raw ~= nil then
+			points, closed, asPixels = shapeFromRaw(raw)
+			if points then note = "value" else note = "value" .. briefShape(raw) end
+		end
+	end
+	if not points then
+		local ok, raw = pcall(function() return self:GetInput("Polyline", req.Time) end)
+		if ok then points, closed, asPixels = shapeFromRaw(raw) end
+		if points then note = "self" end
+	end
+	if not points then
+		local expr
+		pcall(function() expr = InPoly:GetExpression() end)
+		local toolName = type(expr) == "string" and expr:match("^(.+)%.Polyline$") or nil
+		local named
+		if toolName and self.Comp then
+			local okTool, found = pcall(function() return self.Comp:FindTool(toolName) end)
+			if okTool then named = found end
+		end
+		if named then
+			local ok, raw = pcall(function() return named:GetInput("Polyline", req.Time) end)
+			if ok then points, closed, asPixels = shapeFromRaw(raw) end
+			if points then note = "expr" end
+		end
+	end
+	local centerX, centerY = pointOf(InCenter, req, 0.5, 0.5)
+	local size = numberOf(InSize, req, 1)
+	local angle = numberOf(InAngle, req, 0)
+	local lineWidth = numberOf(InWidth, req, 15)
+	if tool then
+		local okCenter, center = pcall(function() return tool:GetInput("Center", req.Time) end)
+		if okCenter and center ~= nil and type(center) ~= "number" then
+			centerX = axis(center, { "X", "x" }, 1, centerX)
+			centerY = axis(center, { "Y", "y" }, 2, centerY)
+		end
+		size = toolNumber(tool, "Size", req.Time, size)
+		angle = toolNumber(tool, "ZRotation", req.Time, angle)
+		if numberOf(InMatchWidth, req, 1) >= 0.5 then
+			local border = toolNumber(tool, "BorderWidth", req.Time, nil)
+			local maskW = toolNumber(tool, "MaskWidth", req.Time, nil)
+			if border and maskW and maskW > 0 then lineWidth = border * maskW end
+		end
+	end
+	return points, closed, centerX, centerY, size, angle, lineWidth, note, asPixels
+end
+
+local function paint(img, outline, w, aspectX, aspectY, red, green, blue, opacity)
+	if outline.vertices < 3 then return end
+	local ic = ImageChannel(img, 8)
+	local fill = FillStyle()
+	local style = ChannelStyle()
+	local alpha = clamp(opacity, 0, 1)
+	style.Color = Pixel({ R = red, G = green, B = blue, A = alpha })
+	style.BlurType = "BT_Box"
+	style.SoftnessX = 1
+	style.SoftnessY = 1
+	ic:SetStyleFill(fill)
+	local shape = Shape()
+	local function sx(x) return x / w end
+	local function sy(y) return y * aspectY / (w * aspectX) end
+	local any = false
+	for _, loop in ipairs(outline.loops) do
+		if #loop >= 3 then
+			shape:MoveTo(sx(loop[1].x), sy(loop[1].y))
+			for i = 2, #loop do
+				shape:LineTo(sx(loop[i].x), sy(loop[i].y))
+			end
+			shape:Close()
+			any = true
+		end
+	end
+	if not any then return end
+	ic:ShapeFill(shape)
+	ic:PutToImage("CM_Merge", style)
+end
+
+local function widthPercents(req)
+	local done = false
+	pcall(function() done = self:GetData("PathStroke.Widths3") == 1 end)
+	if done then
+		return numberOf(InStartWidth, req, 100),
+			numberOf(InMidWidth, req, 100),
+			numberOf(InEndWidth, req, 100)
+	end
+	pcall(function() self:SetData("PathStroke.Widths3", 1) end)
+	local startThick = numberOf(InStartTaper, req, 0) >= 0.5
+	local endThick = numberOf(InEndTaper, req, 0) >= 0.5
+	local thick = numberOf(InThickness, req, 200)
+	local middle = numberOf(InMiddle, req, 1)
+	local fadeIn = numberOf(InFadeIn, req, 0)
+	local fadeOut = numberOf(InFadeOut, req, 0)
+	local startPct, midPct, endPct
+	if startThick and endThick then
+		if middle >= 0.999 then
+			startPct, midPct, endPct = thick, thick, thick
+		else
+			startPct, endPct = thick, thick
+			midPct = thick * middle
+		end
+	elseif startThick or endThick then
+		startPct = startThick and thick or 0
+		endPct = endThick and thick or 0
+		midPct = thick
+	elseif fadeIn <= 1e-4 and fadeOut <= 1e-4 and middle >= 0.999 then
+		startPct, midPct, endPct = 100, 100, 100
+	else
+		startPct, endPct = 0, 0
+		midPct = middle * 100
+	end
+	local function limitPct(value)
+		if value < 0 then return 0 end
+		if value > 800 then return 800 end
+		return value
+	end
+	startPct, midPct, endPct = limitPct(startPct), limitPct(midPct), limitPct(endPct)
+	pcall(function()
+		self:SetInput("StartWidth", startPct)
+		self:SetInput("MidWidth", midPct)
+		self:SetInput("EndWidth", endPct)
+	end)
+	return startPct, midPct, endPct
+end
+
+local function widthPoints(req)
+	local startPct, midPct, endPct = widthPercents(req)
+	local midAt = clamp(numberOf(InMiddleAt, req, 0.5), 0, 1)
+	local migrated = false
+	pcall(function() migrated = self:GetData("PathStroke.Points5") == 1 end)
+	local p1, p2, p3, a1, a2, a3
+	if migrated then
+		p1 = numberOf(InPoint1Width, req, 100)
+		p2 = numberOf(InPoint2Width, req, 100)
+		p3 = numberOf(InPoint3Width, req, 100)
+		a1 = clamp(numberOf(InPoint1At, req, 0.25), 0, 1)
+		a2 = clamp(numberOf(InPoint2At, req, 0.5), 0, 1)
+		a3 = clamp(numberOf(InPoint3At, req, 0.75), 0, 1)
+	else
+		pcall(function() self:SetData("PathStroke.Points5", 1) end)
+		local laid = PathStroke.pointLayout(startPct, midPct, endPct, midAt)
+		p1, a1 = laid[1].w, laid[1].at
+		p2, a2 = laid[2].w, laid[2].at
+		p3, a3 = laid[3].w, laid[3].at
+		pcall(function()
+			self:SetInput("Point1Width", p1)
+			self:SetInput("Point1At", a1)
+			self:SetInput("Point2Width", p2)
+			self:SetInput("Point2At", a2)
+			self:SetInput("Point3Width", p3)
+			self:SetInput("Point3At", a3)
+		end)
+	end
+	local stored = {
+		{ at = a1, w = p1 },
+		{ at = a2, w = p2 },
+		{ at = a3, w = p3 },
+	}
+	local counted = false
+	pcall(function() counted = self:GetData("PathStroke.PointCount") == 1 end)
+	local count
+	if counted then
+		count = math.floor(numberOf(InPointCount, req, 1) + 0.5)
+	else
+		pcall(function() self:SetData("PathStroke.PointCount", 1) end)
+		count = PathStroke.choosePointCount(startPct, endPct, stored)
+		pcall(function() self:SetInput("PointCount", count) end)
+	end
+	count = clamp(count, 0, 3)
+	local knots = { { at = 0, w = startPct * 0.01 } }
+	if count >= 1 then knots[#knots + 1] = { at = a1, w = p1 * 0.01 } end
+	if count >= 2 then knots[#knots + 1] = { at = a2, w = p2 * 0.01 } end
+	if count >= 3 then knots[#knots + 1] = { at = a3, w = p3 * 0.01 } end
+	knots[#knots + 1] = { at = 1, w = endPct * 0.01 }
+	return knots, count
+end
+
+function Process(req)
+	adoptName()
+	revealWidthControls()
+	local ok, err = pcall(function()
+		local pre = false
+		pcall(function() pre = req:IsPreCalc() end)
+		local img, w, h, aspectX, aspectY = makeImage(req)
+		if pre then
+			OutImage:Set(req, img)
+			return
+		end
+		local points, closed, centerX, centerY, size, angle, lineWidth, note, asPixels = sourceShape(req)
+		local knots, count = widthPoints(req)
+		revealWidthControls(count)
+		local length, vertices = 0, 0
+		if points then
+			local outline = PathStroke.outline({
+				points = asPixels and nil or points,
+				pixelPoints = asPixels and points or nil,
+				closed = closed,
+				width = w,
+				height = h,
+				centerX = centerX,
+				centerY = centerY,
+				size = size,
+				angle = angle,
+				position = numberOf(InPosition, req, 0),
+				length = numberOf(InLength, req, 1),
+				fadeIn = numberOf(InFadeIn, req, 0),
+				fadeOut = numberOf(InFadeOut, req, 0),
+				lineWidth = lineWidth,
+				knots = knots,
+				flatStart = numberOf(InCap, req, 0) >= 0.5,
+				flatEnd = numberOf(InEndCap, req, 0) >= 0.5,
+			})
+			length = outline.length or 0
+			vertices = outline.vertices or 0
+			paint(img, outline, w, aspectX, aspectY,
+				clamp(numberOf(InRed, req, 1), 0, 1),
+				clamp(numberOf(InGreen, req, 1), 0, 1),
+				clamp(numberOf(InBlue, req, 1), 0, 1),
+				numberOf(InOpacity, req, 1))
+		end
+		pcall(function()
+			self:SetData("PathStroke.Status", {
+				points = points and #points or 0,
+				length = length,
+				vertices = vertices,
+				note = note,
+			})
+		end)
+		OutImage:Set(req, img)
+	end)
+	if not ok then
+		pcall(function() self:SetData("PathStroke.Status", { note = tostring(err) }) end)
+	end
+end

@@ -1,3 +1,4 @@
 # Preserve distribution checksums across platforms.
 AudioWaveForm+/* -text
+PathStroke/* -text
 *.png binary

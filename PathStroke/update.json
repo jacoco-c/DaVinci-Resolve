@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "product": "Path Stroke",
+  "version": "1.1.1",
+  "channel": "draft",
+  "update_enabled": false,
+  "release_tag": "pathstroke-v1.1.1",
+  "release_url": "https://github.com/jacoco-c/DaVinci-Resolve/releases/tag/pathstroke-v1.1.1",
+  "package": {
+    "name": "PathStroke-v1.1.1-Windows.zip",
+    "url": "https://github.com/jacoco-c/DaVinci-Resolve/releases/download/pathstroke-v1.1.1/PathStroke-v1.1.1-Windows.zip",
+    "sha256": "cb17238e13deac1bfc9bf56ecb0a943fd9e6b6729a1636077c2ccda225047992",
+    "size": 91449
+  },
+  "platform": "windows",
+  "tested_host": "DaVinci Resolve Studio 21.2",
+  "restart_required": true,
+  "notes": "Private preparation. Update checks and the install button are not implemented in version 1.1.1. No anonymous download while private or draft."
+}
